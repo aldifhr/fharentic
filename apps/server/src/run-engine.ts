@@ -84,7 +84,7 @@ export const runTick: Tick = (store, sessionId, started) =>
             ? tc.status
             : i === 1 && current.findings.length
               ? "fail"
-              : "pass";
+              : "untested";
         // The failing case links explicitly to the simulated finding
         // that failed it (first generated finding), keeping prior links.
         const link =
@@ -312,7 +312,33 @@ export const makeRunEngineLive = (options: RunEngineOptions = {}) =>
               const title = tc.title.toLowerCase();
               let status: typeof tc.status = tc.status;
               let note = tc.note;
-              if (/main flow/.test(title)) {
+              if (/console.*network|network.*console/.test(title)) {
+                const origin = (() => {
+                  try {
+                    return new URL(session.targetUrl ?? "").origin;
+                  } catch {
+                    return "";
+                  }
+                })();
+                const errors = result.consoleLogs.filter(
+                  (l) =>
+                    l.level === "error" &&
+                    !/^Failed to load resource|Permissions policy violation/.test(l.text),
+                ).length;
+                const failed = result.networkLogs.filter((l) => {
+                  if (l.status === null || l.status < 400) return false;
+                  try {
+                    return new URL(l.url).origin === origin;
+                  } catch {
+                    return true;
+                  }
+                }).length;
+                status = errors || failed ? "fail" : "pass";
+                note =
+                  errors || failed
+                    ? `${errors} console error(s), ${failed} first-party failed request(s).`
+                    : "No first-party console or network errors.";
+              } else if (/main flow/.test(title)) {
                 status =
                   result.loadOk && !result.steps.some((s) => s.status === "failed")
                     ? "pass"
@@ -323,7 +349,7 @@ export const makeRunEngineLive = (options: RunEngineOptions = {}) =>
               } else if (/invalid input/.test(title)) {
                 if (!result.formSeen) {
                   status = "blocked";
-                  note = "No form fields were found on the target page.";
+                  note = "Not exercised: the run did not fill or submit a form.";
                 } else {
                   const problem = result.steps.some((s) => s.problem && s.tool === "click");
                   status = problem ? "fail" : "pass";
@@ -331,16 +357,34 @@ export const makeRunEngineLive = (options: RunEngineOptions = {}) =>
                     ? "Submitting the form produced console/network error evidence."
                     : "Form filled with safe example values without error evidence.";
                 }
+              } else if (/sign-in/.test(title)) {
+                const creds = extractCredentials(brief || session.prompt);
+                if (!creds.password) {
+                  status = "blocked";
+                  note = "Blocked: the brief names sign-in but gives no password.";
+                } else {
+                  const credentialStepFailed = result.steps.some(
+                    (s) => s.status === "failed" && (s.tool === "type" || s.tool === "click"),
+                  );
+                  status = credentialStepFailed ? "fail" : "pass";
+                  note = credentialStepFailed
+                    ? "Credential entry or submission failed; see the run steps."
+                    : "Credentials were entered and the sign-in flow ran.";
+                }
               } else if (/empty state/.test(title)) {
-                status = result.mainContentOk ? "pass" : "blocked";
-                note = result.mainContentOk
-                  ? "Main content rendered; empty-state specifics were not separately exercised."
-                  : "Main content did not render readable text.";
+                if (!result.mainContentOk) {
+                  status = "blocked";
+                  note = "Blocked: main content did not render readable text.";
+                } else {
+                  status = "untested";
+                  note = "Not exercised: no empty-state step ran.";
+                }
               } else if (/double submit/.test(title)) {
                 status = "blocked";
                 note =
                   "Not exercised: exploration never submits orders/payments or double-submits.";
               }
+              if (status === "untested" && !note) note = "Not exercised by this run.";
               const linkedFindingIds =
                 status === "fail" && firstFinding
                   ? [...new Set([...(tc.linkedFindingIds ?? []), firstFinding.id])]

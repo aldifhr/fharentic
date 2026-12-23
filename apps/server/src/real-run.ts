@@ -807,18 +807,29 @@ export async function runRealExploration(options: RealRunOptions): Promise<RealR
         await runStep(
           "Check that no console or network errors occurred",
           "assert",
-          "Console errors and 4xx/5xx responses captured so far count as problems.",
+          "First-party console errors and 4xx/5xx responses captured so far count as problems; third-party analytics noise does not.",
           "browser (Console + network)",
           undefined,
           async () => {
-            const errors = consoleLogs.filter((l) => l.level === "error").length;
-            const failed = networkLogs.filter((l) => l.status !== null && l.status >= 400).length;
+            const errors = consoleLogs.filter(
+              (l) =>
+                l.level === "error" &&
+                !/^Failed to load resource|Permissions policy violation/.test(l.text),
+            ).length;
+            const failed = networkLogs.filter((l) => {
+              if (l.status === null || l.status < 400) return false;
+              try {
+                return new URL(l.url).origin === new URL(targetUrl).origin;
+              } catch {
+                return true;
+              }
+            }).length;
             if (errors || failed) {
               throw new Error(
                 `${errors} console error(s), ${failed} failed network request(s) captured`,
               );
             }
-            return "No console errors or failed network requests captured.";
+            return "No first-party console errors or failed network requests captured.";
           },
         );
         if (Date.now() < deadline) {
@@ -926,9 +937,16 @@ async function executePlanned(
 ): Promise<void> {
   const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const nameOf = (label: string, verb: RegExp) => label.replace(verb, "").trim();
+  /** Use a planned target as a CSS selector when it looks like one. */
+  const selectorFor = (target?: string): string | null => {
+    if (!target || target.includes("://")) return null;
+    if (/^[#.[]/.test(target)) return target;
+    if (/^[a-z][\w-]*(?:\[|#|\.|:)/i.test(target)) return target;
+    return null;
+  };
   for (const plannedStep of planned.slice(0, 10)) {
     if (Date.now() >= ctx.deadline) break;
-    const label = plannedStep.action ?? plannedStep.label;
+    const label = plannedStep.label || plannedStep.action || "";
     if (plannedStep.tool === "navigate") continue; // Open already ran.
     const detail = plannedStep.detail || label;
     if (plannedStep.tool === "type") {
@@ -950,10 +968,13 @@ async function executePlanned(
         plannedStep.target,
         isPassword ? MASKED_VALUE : value,
         async () => {
+          const selector = selectorFor(plannedStep.target);
           const byLabel = page.getByLabel(new RegExp(escapeRegExp(field), "i")).first();
-          const locator = (await byLabel.count())
-            ? byLabel
-            : page.getByPlaceholder(new RegExp(escapeRegExp(field), "i")).first();
+          const locator = selector
+            ? page.locator(selector).first()
+            : (await byLabel.count())
+              ? byLabel
+              : page.getByPlaceholder(new RegExp(escapeRegExp(field), "i")).first();
           await locator.fill(value, { timeout: ACTION_TIMEOUT_MS });
           return "Field accepted the value.";
         },
@@ -961,13 +982,18 @@ async function executePlanned(
     } else if (plannedStep.tool === "click") {
       const name = nameOf(label, /^click\s+/i) || label;
       await ctx.runStep(label, "click", detail, plannedStep.target, undefined, async () => {
-        const button = page
-          .getByRole("button", { name: new RegExp(escapeRegExp(name), "i") })
-          .first();
-        const locator = (await button.count())
-          ? button
-          : page.getByRole("link", { name: new RegExp(escapeRegExp(name), "i") }).first();
-        await locator.click({ timeout: ACTION_TIMEOUT_MS });
+        const selector = selectorFor(plannedStep.target);
+        if (selector) {
+          await page.locator(selector).first().click({ timeout: ACTION_TIMEOUT_MS });
+        } else {
+          const button = page
+            .getByRole("button", { name: new RegExp(escapeRegExp(name), "i") })
+            .first();
+          const locator = (await button.count())
+            ? button
+            : page.getByRole("link", { name: new RegExp(escapeRegExp(name), "i") }).first();
+          await locator.click({ timeout: ACTION_TIMEOUT_MS });
+        }
         await ctx.settle();
         if (new URL(page.url()).origin !== new URL(ctx.targetUrl).origin) {
           await page.goBack({ timeout: ACTION_TIMEOUT_MS }).catch(() => undefined);
@@ -977,6 +1003,19 @@ async function executePlanned(
       });
     } else if (plannedStep.tool === "assert") {
       await ctx.runStep(label, "assert", detail, plannedStep.target, undefined, async () => {
+        const selector = selectorFor(plannedStep.target);
+        if (selector) {
+          const locator = page.locator(selector).first();
+          const count = await locator.count();
+          const wantAbsent = /absent|not visible|hidden/i.test(plannedStep.value ?? "");
+          if (wantAbsent) {
+            if (count) throw new Error(`${selector} should be absent but is present`);
+            return "Selector is absent as expected.";
+          }
+          if (!count) throw new Error(`${selector} was not found`);
+          await locator.waitFor({ state: "visible", timeout: ACTION_TIMEOUT_MS });
+          return "Selector is visible.";
+        }
         const body = await page.evaluate(() => (document.body?.textContent ?? "").trim());
         ctx.markMainOk(body.length > 0);
         const wanted = (plannedStep.target ?? "").replace(/^main\s*\(|\)$/gi, "").trim();
@@ -1014,6 +1053,21 @@ function buildFindings(input: {
 }): Finding[] {
   const { steps, consoleLogs, networkLogs, networkMeta, targetUrl, loadOk } = input;
   const repro = steps.map((s, i) => `${i + 1}. ${s.action ?? s.label}`).join("\n");
+  const targetOrigin = (() => {
+    try {
+      return new URL(targetUrl).origin;
+    } catch {
+      return "";
+    }
+  })();
+  const isThirdParty = (url: string) => {
+    if (!targetOrigin) return false;
+    try {
+      return new URL(url).origin !== targetOrigin;
+    } catch {
+      return false;
+    }
+  };
   const findings: Finding[] = [];
   const open = steps.find((s) => s.tool === "navigate");
   if (!loadOk && open) {
@@ -1034,7 +1088,7 @@ function buildFindings(input: {
   for (const log of consoleLogs) {
     if (log.level !== "error" || seenConsole.has(log.text) || findings.length >= 8) continue;
     seenConsole.add(log.text);
-    if (/^Failed to load resource/.test(log.text)) continue; // covered by network finding
+    if (/^Failed to load resource|Permissions policy violation/.test(log.text)) continue; // browser/network noise
     findings.push(
       evidenceFinding({
         title: `Console error: ${truncate(log.text, 80)}`,
@@ -1064,18 +1118,21 @@ function buildFindings(input: {
     const key = `${log.method} ${path} ${log.status}`;
     if (seenNetwork.has(key)) continue;
     seenNetwork.add(key);
-    findings.push(
-      evidenceFinding({
-        title: `${log.method} ${truncate(path, 80)} returned ${log.status}`,
-        severity: log.status >= 500 ? "high" : "medium",
-        area: "Network",
-        description: `A ${resource || "network"} request failed during the real run.`,
-        repro,
-        expected: "Requests in the main flow succeed (status below 400).",
-        actual: `${log.method} ${log.url} → ${log.status} in ${log.durationMs}ms.`,
-        evidence: `Network entry at offset ${log.offsetMs}ms of the preview video.`,
-      }),
-    );
+    const thirdParty = isThirdParty(log.url);
+    const created = evidenceFinding({
+      title: `${thirdParty ? "Third-party: " : ""}${log.method} ${truncate(path, 80)} returned ${log.status}`,
+      severity: thirdParty ? "low" : log.status >= 500 ? "high" : "medium",
+      area: thirdParty ? "Third-party" : "Network",
+      description: thirdParty
+        ? `A third-party ${resource || "network"} request (outside ${targetOrigin}) failed during the real run.`
+        : `A ${resource || "network"} request failed during the real run.`,
+      repro,
+      expected: "Requests in the main flow succeed (status below 400).",
+      actual: `${log.method} ${log.url} → ${log.status} in ${log.durationMs}ms.`,
+      evidence: `Network entry at offset ${log.offsetMs}ms of the preview video.`,
+    });
+    if (thirdParty) created.classification = "infrastructure";
+    findings.push(created);
     if (seenNetwork.size >= 3) break;
   }
   for (const step of steps) {

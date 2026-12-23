@@ -16,16 +16,20 @@ import { timeAgo } from "../lib";
 export function RunsView({ go, sessions }: { go: Go; sessions: Session[] | null }) {
   if (sessions === null)
     return (
-      <div className="page">
+      <div className="px-8 py-8 max-w-[964px] mx-auto max-[760px]:px-4 max-[760px]:pt-[22px] max-[760px]:pb-8">
         <h1>Runs</h1>
         <SkeletonCards />
       </div>
     );
   return (
-    <div className="page">
-      <div className="page-head">
+    <div className="px-8 py-8 max-w-[964px] mx-auto max-[760px]:px-4 max-[760px]:pt-[22px] max-[760px]:pb-8">
+      <div className="flex items-center justify-between gap-4 [&>h1]:mb-2">
         <h1>Runs</h1>
-        <button type="button" className="btn-ghost" onClick={() => go("run-groups")}>
+        <button
+          type="button"
+          className="inline-flex items-center gap-1.5 h-9 px-3.5 text-[13.5px] border border-border rounded-md bg-surface font-medium no-underline text-text justify-center hover:bg-paper"
+          onClick={() => go("run-groups")}
+        >
           Run groups
         </button>
       </div>
@@ -35,13 +39,17 @@ export function RunsView({ go, sessions }: { go: Go; sessions: Session[] | null 
           title="No runs yet"
           desc="Each session you start becomes a run here."
           action={
-            <button type="button" className="btn-primary" onClick={() => go("new")}>
+            <button
+              type="button"
+              className="inline-flex items-center gap-[7px] h-9 px-4 bg-lime text-black text-sm font-semibold rounded-md justify-center no-underline hover:bg-lime-hover"
+              onClick={() => go("new")}
+            >
               New session
             </button>
           }
         />
       ) : (
-        <div className="card table-card">
+        <div className="bg-surface border border-border rounded-card px-4 py-1 overflow-x-auto">
           <table>
             <thead>
               <tr>
@@ -56,11 +64,15 @@ export function RunsView({ go, sessions }: { go: Go; sessions: Session[] | null 
               {sessions.map((s) => (
                 // Mouse convenience only; the keyboard path is the real
                 // <button> in the title cell.
-                <tr key={s.id} className="clickable" onClick={() => go("session", s.id)}>
+                <tr
+                  key={s.id}
+                  className="cursor-pointer [&:hover>td]:bg-paper"
+                  onClick={() => go("session", s.id)}
+                >
                   <td>
                     <button
                       type="button"
-                      className="run-link"
+                      className="text-left p-0 hover:underline"
                       aria-label={`Open run ${s.title}`}
                       onClick={(e) => {
                         e.stopPropagation();
@@ -74,8 +86,8 @@ export function RunsView({ go, sessions }: { go: Go; sessions: Session[] | null 
                   <td>
                     <StatusPill status={s.status} />
                   </td>
-                  <td className="num">{s.findings.length}</td>
-                  <td className="num">{timeAgo(s.createdAt)}</td>
+                  <td className="text-right">{s.findings.length}</td>
+                  <td className="text-right">{timeAgo(s.createdAt)}</td>
                 </tr>
               ))}
             </tbody>
@@ -100,13 +112,14 @@ export function QuarantineView({
   );
   const items = all.filter((f) => f.status === tab);
   return (
-    <div className="page">
+    <div className="px-8 py-8 max-w-[964px] mx-auto max-[760px]:px-4 max-[760px]:pt-[22px] max-[760px]:pb-8">
       <h1>Quarantine</h1>
-      <p className="lede">Flaky or known-broken checks, parked so they stop blocking the signal.</p>
+      <p className="text-text-2 max-w-[600px] mb-5 leading-[1.55]">
+        Flaky or known-broken checks, parked so they stop blocking the signal.
+      </p>
       <TabList
         label="Finding status"
-        className="underline-tabs"
-        tabClassName="utab"
+        variant="underline"
         value={tab}
         onChange={setTab}
         tabs={["quarantined", "open", "resolved"].map((t) => ({
@@ -122,7 +135,7 @@ export function QuarantineView({
           desc="Findings you quarantine from a session report will land here."
         />
       ) : (
-        <div className="card table-card">
+        <div className="bg-surface border border-border rounded-card px-4 py-1 overflow-x-auto">
           <table>
             <thead>
               <tr>
@@ -140,10 +153,10 @@ export function QuarantineView({
                   </td>
                   <td>{f.title}</td>
                   <td>{f.sessionTitle}</td>
-                  <td className="num">
+                  <td className="text-right">
                     <button
                       type="button"
-                      className="btn-ghost"
+                      className="inline-flex items-center gap-1.5 h-9 px-3.5 text-[13.5px] border border-border rounded-md bg-surface font-medium no-underline text-text justify-center hover:bg-paper"
                       onClick={async () => {
                         const result = await run("Could not update finding", () =>
                           api.setFindingStatus(

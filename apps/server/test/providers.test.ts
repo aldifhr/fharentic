@@ -42,8 +42,7 @@ describe("provider registry", () => {
       );
       expect(plans.simulated).toEqual({ steps: null, planNote: "" });
       expect(plans.cli.steps).toBeNull();
-      expect(plans.cli.planNote).toContain("not wired yet");
-      expect(plans.cli.planNote).toContain("simulated");
+      expect(plans.cli.planNote).toContain("fell back to the simulated plan");
       expect(plans.customNoKey).toEqual({ steps: null, planNote: "" });
     } finally {
       await runtime.dispose();
@@ -75,7 +74,7 @@ describe("commandExists", () => {
       Effect.all([
         commandExists("node"),
         commandExists("fharentic-no-such-command"),
-        commandExists("/bin/true"),
+        commandExists(process.execPath),
         commandExists("/nonexistent/tool"),
         commandExists("relative/path/tool"),
         commandExists("node; rm -rf /"),

@@ -110,32 +110,46 @@ export const SUGGESTIONS = [
   },
 ];
 
+const PILL_BASE =
+  "inline-flex items-center rounded-[6px] px-[7px] py-px align-[1px] text-[11.5px] leading-[1.5] font-semibold whitespace-nowrap";
+
+const STATUS_PILL: Record<Session["status"], string> = {
+  completed: "bg-lime-tint text-green",
+  running: "bg-amber-tint text-amber",
+  failed: "bg-red-tint text-[#b3261e]",
+};
+
 export function StatusPill({ status }: { status: Session["status"] }) {
-  return <span className={`pill pill-${status}`}>{status[0].toUpperCase() + status.slice(1)}</span>;
+  return (
+    <span className={`${PILL_BASE} ${STATUS_PILL[status]}`}>
+      {status[0].toUpperCase() + status.slice(1)}
+    </span>
+  );
 }
 
 /** Outline circle / lime check status mark, as in plain session rows. */
 export function StatusIcon({ status }: { status: Session["status"] }) {
+  const mark = "grid size-5 flex-none place-items-center";
   if (status === "completed")
     return (
-      <span className="status-icon done" role="img" aria-label="Completed">
+      <span className={`${mark} rounded-full bg-lime text-black`} role="img" aria-label="Completed">
         <Check size={12} strokeWidth={3} />
       </span>
     );
   if (status === "running")
     return (
-      <span className="status-icon running" role="img" aria-label="Running">
-        <Loader2 size={16} strokeWidth={1.5} className="spin" />
+      <span className={`${mark} text-amber`} role="img" aria-label="Running">
+        <Loader2 size={16} strokeWidth={1.5} className="animate-spin" />
       </span>
     );
   if (status === "failed")
     return (
-      <span className="status-icon failed" role="img" aria-label="Failed">
+      <span className={`${mark} text-red`} role="img" aria-label="Failed">
         <X size={16} strokeWidth={1.5} />
       </span>
     );
   return (
-    <span className="status-icon" role="img" aria-label={status}>
+    <span className={`${mark} text-text-3`} role="img" aria-label={status}>
       <Circle size={16} strokeWidth={1.5} />
     </span>
   );
@@ -174,58 +188,96 @@ const TOOL_ICONS: Record<ToolKind, typeof Play> = {
  * result. No card, no status colour — except a spinner while running and
  * a red cross on failure.
  */
-export function StepRow({ step }: { step: ToolStep }) {
+export function StepRow({
+  step,
+  screenshotUrl,
+}: {
+  step: ToolStep;
+  /** Set when the run's screenshot is available from the server. */
+  screenshotUrl?: string;
+}) {
   const [open, setOpen] = useState(false);
+  const [shotFailed, setShotFailed] = useState(false);
   const Icon = step.tool ? TOOL_ICONS[step.tool] : Play;
   const label = step.action ?? step.label;
+  const detailRow = "mb-1 [overflow-wrap:anywhere]";
+  const detailKey = "inline-block min-w-[52px] text-xs font-semibold text-text-3";
   return (
-    <div className="step">
+    <div>
       <button
         type="button"
-        className="step-head"
+        className="flex h-7 w-full items-center gap-2 px-0.5 text-left text-[13px] text-[#76766e] hover:text-text"
         aria-expanded={open}
         aria-label={`${label} (${step.status})`}
         onClick={() => setOpen(!open)}
       >
         <Icon size={14} strokeWidth={1.5} aria-hidden />
-        <span className="step-label">{label}</span>
+        <span className="min-w-0 flex-1 truncate">{label}</span>
         {step.status === "running" && (
-          <Loader2 size={13} strokeWidth={1.5} className="spin" aria-hidden />
+          <Loader2 size={13} strokeWidth={1.5} className="animate-spin" aria-hidden />
         )}
-        {step.status === "failed" && <X size={13} strokeWidth={1.5} className="red" aria-hidden />}
-        <ChevronRight size={14} strokeWidth={1.5} className={open ? "rot90" : ""} aria-hidden />
+        {step.status === "failed" && (
+          <X size={13} strokeWidth={1.5} className="text-red" aria-hidden />
+        )}
+        <ChevronRight size={14} strokeWidth={1.5} className={open ? "rotate-90" : ""} aria-hidden />
       </button>
       {open && (
-        <div className="step-detail">
+        <div className="pt-1 pr-0.5 pb-2.5 pl-6 text-[13px] leading-[1.55] text-text-2">
           {step.target && (
-            <p>
-              <span className="step-key">Target</span> <code>{step.target}</code>
+            <p className={detailRow}>
+              <span className={detailKey}>Target</span> <code>{step.target}</code>
             </p>
           )}
           {step.value && (
-            <p>
-              <span className="step-key">Value</span> <code>{step.value}</code>
+            <p className={detailRow}>
+              <span className={detailKey}>Value</span> <code>{step.value}</code>
             </p>
           )}
           {step.result && (
-            <p>
-              <span className="step-key">Result</span> {step.result}
+            <p className={detailRow}>
+              <span className={detailKey}>Result</span> {step.result}
             </p>
           )}
-          {!step.result && step.detail && <p>{step.detail}</p>}
-          {step.tool === "screenshot" && (
-            <div className="shot-placeholder">Simulated run — no screenshot captured</div>
+          {!step.result && step.detail && <p className={detailRow}>{step.detail}</p>}
+          {step.tool === "screenshot" &&
+            (screenshotUrl && !shotFailed ? (
+              <a
+                href={screenshotUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="mt-2 block overflow-hidden rounded-card border border-border bg-paper"
+              >
+                <img
+                  src={screenshotUrl}
+                  alt="Screenshot captured during the run"
+                  className="block w-full"
+                  onError={() => setShotFailed(true)}
+                />
+              </a>
+            ) : (
+              <div className="mt-2 rounded-card border border-dashed border-border-strong bg-paper px-3 py-[22px] text-center text-[12.5px] text-text-2">
+                No screenshot captured
+              </div>
+            ))}
+          {step.at && (
+            <p className="text-[12.5px] leading-[1.45] text-text-2">{clock(step.at)}</p>
           )}
-          {step.at && <p className="meta">{clock(step.at)}</p>}
         </div>
       )}
     </div>
   );
 }
 
+const SEVERITY_PILL: Record<string, string> = {
+  critical: "border border-border-strong bg-transparent text-text-2",
+  high: "border border-border-strong bg-transparent text-text-2",
+  medium: "border border-border-strong bg-transparent text-text-2",
+  low: "border border-border-strong bg-transparent text-text-2",
+};
+
 export function SeverityPill({ severity }: { severity: string }) {
   return (
-    <span className={`pill pill-sev-${severity}`}>
+    <span className={`${PILL_BASE} ${SEVERITY_PILL[severity] ?? ""}`}>
       {severity[0].toUpperCase() + severity.slice(1)}
     </span>
   );
@@ -243,12 +295,12 @@ export function EmptyState({
   action?: ReactNode;
 }) {
   return (
-    <div className="empty">
-      <div className="empty-tile">
+    <div className="px-5 py-12 text-center">
+      <div className="mx-auto mb-3 grid size-10 place-items-center rounded-card border border-border bg-surface text-text-2">
         <Icon size={18} strokeWidth={1.5} />
       </div>
       <h3>{title}</h3>
-      <p>{desc}</p>
+      <p className="mb-4 text-[13px] text-text-2">{desc}</p>
       {action}
     </div>
   );
@@ -259,12 +311,15 @@ export function SkeletonCards({ n = 3 }: { n?: number }) {
   return (
     <div role="status" aria-label="Loading">
       {placeholders.map((key) => (
-        <div className="session-card skeleton" key={key}>
-          <div className="sk sk-thumb" />
-          <div className="sk-lines">
-            <div className="sk" style={{ width: "45%" }} />
+        <div
+          className="pointer-events-none flex min-h-11 w-full items-center gap-3 border-b border-border px-2.5 py-2"
+          key={key}
+        >
+          <div className="h-5 w-5 flex-none rounded-full bg-hover" />
+          <div className="flex flex-1 flex-col gap-2">
+            <div className="h-[13px] rounded-[5px] bg-hover" style={{ width: "45%" }} />
           </div>
-          <div className="sk" style={{ width: 72 }} />
+          <div className="h-[13px] rounded-[5px] bg-hover" style={{ width: 72 }} />
         </div>
       ))}
     </div>
@@ -287,17 +342,25 @@ export function TabList({
   tabs,
   value,
   onChange,
-  className = "segmented",
-  tabClassName = "seg",
+  variant = "segmented",
 }: {
   label: string;
   tabs: TabDef[];
   value: string;
   onChange: (id: string) => void;
-  className?: string;
-  tabClassName?: string;
+  variant?: "segmented" | "underline";
 }) {
   const refs = useRef<(HTMLButtonElement | null)[]>([]);
+  const underline = variant === "underline";
+  const listClass = underline
+    ? "mb-5 flex gap-5 border-b border-border"
+    : "mb-4 inline-flex max-w-full flex-wrap gap-0.5 rounded-full border border-border bg-paper p-[3px]";
+  const tabClass = underline
+    ? "inline-flex items-center gap-1.5 px-0.5 py-2 font-medium text-text-2"
+    : "inline-flex h-7 items-center gap-1.5 rounded-full px-[13px] text-[13.5px] font-medium text-text-2";
+  const selectedClass = underline
+    ? "text-text shadow-[inset_0_-2px_0_var(--text)]"
+    : "bg-surface text-text shadow-[0_0_0_1px_var(--border)]";
 
   const onKeyDown = (e: React.KeyboardEvent, index: number) => {
     let next: number | null = null;
@@ -312,7 +375,7 @@ export function TabList({
   };
 
   return (
-    <div className={className} role="tablist" aria-label={label}>
+    <div className={listClass} role="tablist" aria-label={label}>
       {tabs.map((tab, i) => (
         <button
           type="button"
@@ -323,12 +386,12 @@ export function TabList({
           role="tab"
           aria-selected={value === tab.id}
           tabIndex={value === tab.id ? 0 : -1}
-          className={value === tab.id ? `${tabClassName} selected` : tabClassName}
+          className={`${tabClass} ${value === tab.id ? selectedClass : ""}`}
           onClick={() => onChange(tab.id)}
           onKeyDown={(e) => onKeyDown(e, i)}
         >
           {tab.label}
-          {tab.count !== undefined && <span className="seg-count">{tab.count}</span>}
+          {tab.count !== undefined && <span className="text-xs text-text-3">{tab.count}</span>}
         </button>
       ))}
     </div>
@@ -355,7 +418,13 @@ export function Composer({
 }) {
   const followup = variant === "followup";
   return (
-    <div className={`composer ${followup ? "composer-followup" : ""}`}>
+    <div
+      className={
+        followup
+          ? "rounded-xl border border-border bg-surface px-2.5 pt-2.5 pb-2 shadow-[0_1px_3px_rgba(28,28,26,0.05)]"
+          : "rounded-xl border border-border-strong bg-surface px-3 pt-3 pb-2.5 shadow-[0_1px_2px_rgba(28,28,26,0.04),0_8px_24px_rgba(28,28,26,0.05)]"
+      }
+    >
       <textarea
         value={value}
         placeholder={placeholder}
@@ -365,14 +434,15 @@ export function Composer({
         onKeyDown={(e) => {
           if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) onSend();
         }}
+        className={`w-full resize-y border-0 bg-transparent p-0.5 leading-[1.45] text-text [font:inherit] placeholder:text-text-3 focus:outline-none ${followup ? "mb-0.5 min-h-[30px]" : "mb-1.5 min-h-11"}`}
       />
-      <div className="composer-bar">
+      <div className="flex items-center gap-2 max-[760px]:gap-1.5">
         <button
           type="button"
-          className="icon-btn"
+          className="grid h-8 w-8 place-items-center rounded-[6px] text-text-2 hover:bg-hover hover:text-text disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent disabled:hover:text-text-2"
           disabled
-          aria-label="Attach file — belum tersedia"
-          title="Belum tersedia"
+          aria-label="Attach file — not available"
+          title="Not available"
         >
           {followup ? (
             <Plus size={16} strokeWidth={1.5} />
@@ -380,28 +450,45 @@ export function Composer({
             <Paperclip size={16} strokeWidth={1.5} />
           )}
         </button>
-        {!followup && <span className="mode-pill">Explore</span>}
-        {!followup && (pill ?? <span className="mode-pill muted-pill">Simulated</span>)}
-        <span className="spacer" />
+        {!followup && (
+          <span className="rounded-full border border-border bg-panel px-2.5 py-[3px] text-[12.5px] font-medium max-[760px]:hidden">
+            Explore
+          </span>
+        )}
+        {!followup &&
+          (pill ?? (
+            <span className="rounded-full border border-border bg-panel px-2.5 py-[3px] text-[12.5px] font-medium text-text-2 max-[760px]:hidden">
+              Simulated
+            </span>
+          ))}
+        <span className="flex-1" />
         {!followup && (
           <button
             type="button"
-            className="icon-btn"
+            className="grid h-8 w-8 place-items-center rounded-[6px] text-text-2 hover:bg-hover hover:text-text disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent disabled:hover:text-text-2"
             disabled
-            aria-label="Voice input — belum tersedia"
-            title="Belum tersedia"
+            aria-label="Voice input — not available"
+            title="Not available"
           >
             <Mic size={16} strokeWidth={1.5} />
           </button>
         )}
         <button
           type="button"
-          className={`send-btn ${followup ? "send-square" : ""}`}
+          className={
+            followup
+              ? "grid size-8 flex-none place-items-center rounded-card bg-hover text-text disabled:cursor-default disabled:text-text-3 disabled:opacity-55"
+              : "grid size-8 flex-none place-items-center rounded-full bg-text text-white disabled:cursor-default disabled:opacity-35"
+          }
           aria-label="Send"
           disabled={busy || !value.trim()}
           onClick={onSend}
         >
-          {busy ? <Loader2 size={16} className="spin" /> : <ArrowUp size={16} strokeWidth={2} />}
+          {busy ? (
+            <Loader2 size={16} className="animate-spin" />
+          ) : (
+            <ArrowUp size={16} strokeWidth={2} />
+          )}
         </button>
       </div>
     </div>
@@ -411,26 +498,37 @@ export function Composer({
 export function SessionCard({ s, go }: { s: Session; go: Go }) {
   const done = s.steps.filter((x) => x.status === "done").length;
   return (
-    <button type="button" className="session-card" onClick={() => go("session", s.id)}>
+    <button
+      type="button"
+      className="flex min-h-11 w-full items-center gap-3 border-b border-border bg-transparent px-2.5 py-2 text-left hover:bg-paper"
+      onClick={() => go("session", s.id)}
+    >
       <StatusIcon status={s.status} />
-      <span className="session-main">
-        <strong>
+      <span className="flex min-w-0 flex-1 items-baseline gap-2.5">
+        <strong className="truncate text-sm font-medium">
           {s.title}
-          {s.seed && <span className="seed-tag">example</span>}
+          {s.seed && (
+            <span className="ml-2 rounded-[6px] border border-border bg-paper px-1.5 align-[2px] text-[11px] font-semibold text-text-2">
+              example
+            </span>
+          )}
         </strong>
         {s.findings.length > 0 && (
-          <span className="session-findings">
+          <span className="flex-none whitespace-nowrap text-[12.5px] text-text-2 max-[760px]:hidden">
             {s.findings.length} finding{s.findings.length > 1 ? "s" : ""}
           </span>
         )}
       </span>
-      <span className="session-side">
+      <span className="inline-flex flex-none items-center gap-[7px] whitespace-nowrap text-[12.5px] text-text-2">
         <Globe size={14} strokeWidth={1.5} aria-hidden /> {s.platform} · {timeAgo(s.createdAt)}
-        <span className="session-side-extra">
+        <span className="max-[760px]:hidden">
           {" "}
           · {duration(s.durationSec)} · {done}/{s.steps.length}
         </span>
-        <span className="avatar-tile" aria-hidden>
+        <span
+          className="grid h-5 w-5 place-items-center rounded-full bg-text text-[10px] font-bold text-white"
+          aria-hidden
+        >
           {s.platform[0]}
         </span>
       </span>
@@ -454,25 +552,27 @@ export function FindingCard({
     if (result.ok) await reload();
   };
   return (
-    <div className="card finding">
+    <div className="mb-2.5 rounded-card border border-border bg-surface px-4 py-0.5">
       <button
         type="button"
-        className="finding-head"
+        className="flex min-h-11 w-full items-center gap-2.5 py-2 text-left"
         onClick={() => setOpen(!open)}
         aria-expanded={open}
       >
         <SeverityPill severity={f.severity} />
-        <strong>{f.title}</strong>
-        <span className="meta">
+        <strong className="flex-1 font-semibold">{f.title}</strong>
+        <span className="text-[12.5px] leading-[1.45] text-text-2">
           {f.area} · {f.status}
         </span>
-        <ChevronDown size={15} className={open ? "rot" : ""} />
+        <ChevronDown size={15} className={open ? "rotate-180" : ""} />
       </button>
       {open && (
-        <div className="finding-body">
+        <div className="pb-3.5">
           <p>{f.description}</p>
           <h4>Steps to reproduce</h4>
-          <pre>{f.repro}</pre>
+          <pre className="mt-1 mb-2.5 rounded-[6px] border border-border bg-paper px-3 py-2.5 text-[12.5px] whitespace-pre-wrap">
+            {f.repro}
+          </pre>
           <p>
             <strong>Expected:</strong> {f.expected || "—"}
           </p>
@@ -484,11 +584,11 @@ export function FindingCard({
               <strong>Evidence:</strong> {f.evidence}
             </p>
           )}
-          <div className="row-gap">
+          <div className="flex flex-wrap items-center gap-2">
             {f.status !== "quarantined" && (
               <button
                 type="button"
-                className="btn-ghost"
+                className="inline-flex h-9 items-center justify-center gap-1.5 rounded-[6px] border border-border bg-surface px-3.5 text-[13.5px] font-medium text-text hover:bg-paper"
                 onClick={() => void setStatus("quarantined")}
               >
                 Quarantine
@@ -497,18 +597,22 @@ export function FindingCard({
             {f.status !== "resolved" && (
               <button
                 type="button"
-                className="btn-ghost"
+                className="inline-flex h-9 items-center justify-center gap-1.5 rounded-[6px] border border-border bg-surface px-3.5 text-[13.5px] font-medium text-text hover:bg-paper"
                 onClick={() => void setStatus("resolved")}
               >
                 Mark resolved
               </button>
             )}
             {f.status !== "open" && (
-              <button type="button" className="btn-ghost" onClick={() => void setStatus("open")}>
+              <button
+                type="button"
+                className="inline-flex h-9 items-center justify-center gap-1.5 rounded-[6px] border border-border bg-surface px-3.5 text-[13.5px] font-medium text-text hover:bg-paper"
+                onClick={() => void setStatus("open")}
+              >
                 Reopen
               </button>
             )}
-            <span className="meta">session {sessionId}</span>
+            <span className="text-[12.5px] leading-[1.45] text-text-2">session {sessionId}</span>
           </div>
         </div>
       )}

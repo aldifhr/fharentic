@@ -1,4 +1,4 @@
-import type { Session } from "@fharentic/shared/types";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   type Dispatch,
   type SetStateAction,
@@ -8,35 +8,21 @@ import {
   useState,
 } from "react";
 import { api } from "./api";
-import { isAbortError, useErrors } from "./errors";
+import { useErrors } from "./errors";
 
 /**
- * Latest-request gate: starting a new request aborts the previous one and
- * invalidates its sequence number, so a slow stale response can never
- * overwrite a newer one. Unmount aborts and invalidates too (no setState
- * after unmount).
+ * Server state lives in TanStack Query: caching, deduplication, polling via
+ * `refetchInterval`, and cancellation through the `signal` handed to each
+ * query function. Mutations still go through `run()` in errors.tsx and then
+ * invalidate the affected query.
  */
-function useRequestGate() {
-  const seq = useRef(0);
-  const controller = useRef<AbortController | null>(null);
 
-  const begin = useCallback(() => {
-    controller.current?.abort();
-    const ctrl = new AbortController();
-    controller.current = ctrl;
-    const mine = ++seq.current;
-    return { signal: ctrl.signal, isCurrent: () => seq.current === mine };
-  }, []);
-
-  useEffect(
-    () => () => {
-      seq.current++;
-      controller.current?.abort();
-    },
-    [],
-  );
-
-  return begin;
+/** Report a query failure to the global banner exactly when it changes. */
+function useReportQueryError(error: Error | null, label: string) {
+  const { reportError } = useErrors();
+  useEffect(() => {
+    if (error) reportError(label, error);
+  }, [error, label, reportError]);
 }
 
 /**
@@ -44,80 +30,46 @@ function useRequestGate() {
  * when nothing runs there is no polling at all (actions refresh explicitly).
  */
 export function useSessions() {
-  const { reportError, clearError } = useErrors();
-  const [sessions, setSessions] = useState<Session[] | null>(null);
-  const begin = useRequestGate();
+  const queryClient = useQueryClient();
+  const query = useQuery({
+    queryKey: ["sessions"],
+    queryFn: ({ signal }) => api.sessions(signal),
+    refetchInterval: (q) =>
+      (q.state.data ?? []).some((s) => s.status === "running") ? 2500 : false,
+  });
+  useReportQueryError(
+    query.error,
+    "Could not load sessions — is the server running on port 8787?",
+  );
 
-  const refresh = useCallback(async () => {
-    const { signal, isCurrent } = begin();
-    try {
-      const data = await api.sessions(signal);
-      if (!isCurrent()) return;
-      setSessions(data);
-      clearError();
-    } catch (err) {
-      if (!isCurrent() || isAbortError(err)) return;
-      reportError("Could not load sessions — is the server running on port 8787?", err);
-    }
-  }, [begin, clearError, reportError]);
-
-  useEffect(() => {
-    void refresh();
-  }, [refresh]);
-
-  const hasRunning = (sessions ?? []).some((s) => s.status === "running");
-  useEffect(() => {
-    if (!hasRunning) return;
-    const t = setInterval(() => void refresh(), 2500);
-    return () => clearInterval(t);
-  }, [hasRunning, refresh]);
-
-  return { sessions, refresh };
+  const refresh = useCallback(
+    () => queryClient.invalidateQueries({ queryKey: ["sessions"] }).then(() => undefined),
+    [queryClient],
+  );
+  return { sessions: query.data ?? null, refresh };
 }
 
 /**
- * One session's detail. Loads once, then polls every 1.2s only while the run
- * is running. `load()` is the explicit reload after a mutation — sending a
- * follow-up to a finished session flips it back to running, which restarts
- * polling through the effect below.
+ * One session's detail. Polls every 1.2s only while the run is running.
+ * `load()` is the explicit reload after a mutation — sending a follow-up to a
+ * finished session flips it back to running, which restarts polling.
  */
 export function useSession(id: string) {
-  const { reportError, clearError } = useErrors();
-  const [session, setSession] = useState<Session | null>(null);
-  const [loadedId, setLoadedId] = useState(id);
-  const begin = useRequestGate();
-
-  // Never show the previous session's data under a new id.
-  if (loadedId !== id) {
-    setLoadedId(id);
-    setSession(null);
-  }
+  const queryClient = useQueryClient();
+  const query = useQuery({
+    queryKey: ["session", id],
+    queryFn: ({ signal }) => api.session(id, signal),
+    refetchInterval: (q) => (q.state.data?.status === "running" ? 1200 : false),
+  });
+  useReportQueryError(query.error, "Could not load this session");
 
   const load = useCallback(async () => {
-    const { signal, isCurrent } = begin();
-    try {
-      const data = await api.session(id, signal);
-      if (!isCurrent()) return;
-      setSession(data);
-      clearError();
-    } catch (err) {
-      if (!isCurrent() || isAbortError(err)) return;
-      reportError("Could not load this session", err);
-    }
-  }, [begin, clearError, id, reportError]);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
-
-  const running = session?.status === "running";
-  useEffect(() => {
-    if (!running) return;
-    const t = setInterval(() => void load(), 1200);
-    return () => clearInterval(t);
-  }, [running, load]);
-
-  return { session, load };
+    // Cancel any in-flight fetch first: its response is stale by definition,
+    // and TanStack Query discards it once cancelled.
+    await queryClient.cancelQueries({ queryKey: ["session", id] });
+    await queryClient.invalidateQueries({ queryKey: ["session", id] });
+  }, [queryClient, id]);
+  return { session: query.data ?? null, load };
 }
 
 /**
@@ -152,42 +104,28 @@ export function useSyncedForm<T>(serverValue: T): {
 }
 
 /**
- * One-shot remote load for feature views: aborts on unmount/reload, reports
- * failures to the global banner (e.g. an endpoint that is not ready yet
- * answers 404), and exposes `failed` so the view can show an honest empty
- * state instead of a spinner forever.
+ * One-shot remote load for feature views, backed by TanStack Query: failures
+ * go to the global banner (e.g. an endpoint that is not ready yet answers
+ * 404) and `failed` lets the view show an honest empty state instead of a
+ * spinner forever.
  */
 export function useRemote<T>(
   label: string,
   fetcher: (signal: AbortSignal) => Promise<T>,
 ): { data: T | null; failed: boolean; reload: () => Promise<void> } {
-  const { reportError } = useErrors();
-  const [data, setData] = useState<T | null>(null);
-  const [failed, setFailed] = useState(false);
   const fetcherRef = useRef(fetcher);
   fetcherRef.current = fetcher;
-  const ctrlRef = useRef<AbortController | null>(null);
+  const queryClient = useQueryClient();
+  const query = useQuery({
+    queryKey: ["remote", label],
+    queryFn: ({ signal }) => fetcherRef.current(signal),
+    retry: false,
+  });
+  useReportQueryError(query.error, label);
 
-  const reload = useCallback(async () => {
-    ctrlRef.current?.abort();
-    const ctrl = new AbortController();
-    ctrlRef.current = ctrl;
-    try {
-      const result = await fetcherRef.current(ctrl.signal);
-      if (ctrl.signal.aborted) return;
-      setData(result);
-      setFailed(false);
-    } catch (err) {
-      if (ctrl.signal.aborted || isAbortError(err)) return;
-      setFailed(true);
-      reportError(label, err);
-    }
-  }, [label, reportError]);
-
-  useEffect(() => {
-    void reload();
-    return () => ctrlRef.current?.abort();
-  }, [reload]);
-
-  return { data, failed, reload };
+  const reload = useCallback(
+    () => queryClient.invalidateQueries({ queryKey: ["remote", label] }).then(() => undefined),
+    [queryClient, label],
+  );
+  return { data: query.data ?? null, failed: query.isError, reload };
 }

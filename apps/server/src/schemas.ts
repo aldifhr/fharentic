@@ -28,6 +28,7 @@ export const CreateSessionBody = Schema.Struct({
   platform: Schema.optional(PlatformSchema),
   mode: Schema.optional(ModeSchema),
   providerId: optStr(200),
+  model: optStr(200),
   charter: optStr(10_000),
   script: optStr(100_000),
 });
@@ -74,6 +75,7 @@ export const SettingsBody = Schema.Struct({
   email: optStr(320),
   workspace: optStr(200),
   role: optStr(200),
+  workspaces: Schema.optional(Schema.Array(bounded(200))),
 });
 /** Only the five checklist keys the web app knows, each a real boolean. */
 export const ChecklistBody = Schema.Struct({
@@ -200,6 +202,7 @@ export const SessionSchema = Schema.Struct({
   providerName: Schema.String,
   model: Schema.String,
   seed: Schema.optional(Schema.Boolean),
+  workspace: Schema.optional(bounded(200)),
   createdAt: Schema.String,
   updatedAt: Schema.String,
   durationSec: Schema.Number,
@@ -248,7 +251,9 @@ export const SettingsSchema = Schema.Struct({
   email: Schema.String,
   workspace: Schema.String,
   role: Schema.String,
+  workspaces: Schema.optional(Schema.Array(bounded(200))),
 });
+export const WorkspaceBody = Schema.Struct({ name: optStr(200) });
 
 /**
  * Full legacy db.json shape (M4): every entity, settings, checklist and

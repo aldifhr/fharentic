@@ -8,8 +8,8 @@ Project baru ramping, web dulu (tanpa desktop/Electron), untuk kerja QA manual
 
 ## Stack & struktur
 
-- Web: React 19 + Vite 7 + TypeScript, CSS biasa dengan design tokens
-  (CSS variables), ikon lucide-react. Tanpa Tailwind/UI kit.
+- Web: React 19 + Vite 7 + TypeScript, Tailwind v4 dengan design tokens
+  (CSS variables), ikon lucide-react.
 - Server: Node TypeScript (`node:http` + tsx), API JSON, data file JSON lokal
   `data/db.json` (gitignored, seed otomatis), serve `dist/` saat production.
 - Satu `package.json`: `dev` (web 5173 + api 8787), `build`, `start` (8787),

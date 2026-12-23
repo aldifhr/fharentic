@@ -5,6 +5,7 @@ import {
   readFileSync,
   readSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, extname, join, resolve, sep } from "node:path";
@@ -65,6 +66,7 @@ import {
   TestCaseBody,
   ToggleRuleBody,
   UpdateProviderBody,
+  WorkspaceBody,
 } from "./schemas.js";
 import { Store } from "./store.js";
 import { defaultProjectDir, loadSuite, runSuite, summarizeTests } from "./test-service.js";
@@ -413,11 +415,83 @@ export const makeRoutesLive = (projectDir: string = defaultProjectDir()) =>
         }),
       );
 
+      // --- Workspaces (projects) -----------------------------------------------
+      // settings.workspace is the active workspace name and settings.workspaces
+      // the known list. A session belongs to exactly one workspace, so every
+      // session route below is scoped to the active one.
+      const workspaceNames = (settings: { workspace: string; workspaces?: string[] }) => [
+        ...new Set([...(settings.workspaces ?? []), settings.workspace].filter(Boolean)),
+      ];
+      const inWorkspace = (session: { workspace?: string }, settings: { workspace: string }) =>
+        !session.workspace || session.workspace === settings.workspace;
+      const workspaceList = (settings: { workspace: string; workspaces?: string[] }) => ({
+        workspaces: workspaceNames(settings),
+        current: settings.workspace,
+      });
+
+      yield* add("GET", "/api/workspaces", () =>
+        Effect.gen(function* () {
+          const db = yield* store.db;
+          return yield* json(workspaceList(db.settings));
+        }),
+      );
+
+      yield* add("POST", "/api/workspaces", (req) =>
+        Effect.gen(function* () {
+          const body = yield* decodeBody(WorkspaceBody, yield* readBody(req), "name is required");
+          const name = (body.name ?? "").trim();
+          if (!name) return yield* Effect.fail(badRequest("name is required"));
+          const settings = yield* store.mutate((draft) => {
+            const names = workspaceNames(draft.settings);
+            draft.settings.workspaces = names.includes(name) ? names : [...names, name];
+            draft.settings.workspace = name;
+            return draft.settings;
+          });
+          return yield* json(workspaceList(settings), 201);
+        }),
+      );
+
+      yield* add("PUT", "/api/workspaces/active", (req) =>
+        Effect.gen(function* () {
+          const body = yield* decodeBody(WorkspaceBody, yield* readBody(req), "name is required");
+          const name = (body.name ?? "").trim();
+          const settings = yield* store.mutate((draft) => {
+            const names = workspaceNames(draft.settings);
+            if (!name || !names.includes(name)) throw notFound("workspace not found");
+            draft.settings.workspace = name;
+            draft.settings.workspaces = names;
+            return draft.settings;
+          });
+          return yield* json(workspaceList(settings));
+        }),
+      );
+
+      yield* add("DELETE", "/api/workspaces/:name", (req) =>
+        Effect.gen(function* () {
+          yield* readBody(req);
+          const name = yield* param("name");
+          const settings = yield* store.mutate((draft) => {
+            const names = workspaceNames(draft.settings);
+            if (!names.includes(name)) throw notFound("workspace not found");
+            if (names.length <= 1) throw badRequest("the last workspace cannot be deleted");
+            const hasSessions = draft.sessions.some((s) => (s.workspace || "") === name);
+            if (hasSessions) throw badRequest("workspace still has sessions");
+            draft.settings.workspaces = names.filter((n) => n !== name);
+            if (draft.settings.workspace === name)
+              draft.settings.workspace = draft.settings.workspaces[0];
+            return draft.settings;
+          });
+          return yield* json(workspaceList(settings));
+        }),
+      );
+
       // --- Sessions -----------------------------------------------------------
       yield* add("GET", "/api/sessions", () =>
         Effect.gen(function* () {
           const db = yield* store.db;
-          const sessions = [...db.sessions].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+          const sessions = db.sessions
+            .filter((s) => inWorkspace(s, db.settings))
+            .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
           return yield* json(
             yield* checked(Schema.Array(SessionSchema), sessions.map(publicSession)),
           );
@@ -437,6 +511,10 @@ export const makeRoutesLive = (projectDir: string = defaultProjectDir()) =>
           const requestedId = body.providerId?.trim() ? body.providerId : db.activeProviderId;
           const provider = db.providers.find((p) => p.id === requestedId);
           if (!provider) return yield* Effect.fail(notFound("provider not found"));
+          // A model typed in the composer overrides the provider's saved one
+          // for this session (and for its planning call).
+          const chosenModel = body.model?.trim() ?? "";
+          const planProvider = chosenModel ? { ...provider, model: chosenModel } : provider;
           // A URL in the brief means a real Playwright run; no URL keeps the
           // honestly-labelled simulation. Blocked URLs (file://, embedded
           // credentials, metadata) are rejected outright.
@@ -444,12 +522,13 @@ export const makeRoutesLive = (projectDir: string = defaultProjectDir()) =>
           if (briefUrl.kind === "blocked") {
             return yield* Effect.fail(badRequest(briefUrl.reason));
           }
-          const planned = yield* registry.forProvider(provider).plan(provider, prompt);
           const real = briefUrl.kind === "ok";
-          // Real + LLM plan: pending steps execute in the browser. Real
-          // without a plan: programmed exploration builds steps live.
-          // Simulated: keyword-planned steps on a timer.
-          const steps = planned.steps ?? (real ? [] : planSteps(prompt));
+          // Create the session immediately and plan in the background, so the
+          // UI opens the session instead of waiting on the LLM/CLI. Simulated
+          // runs already have keyword-planned steps to show while planning.
+          const steps = real
+            ? [step(`Planning with ${provider.name}`, "The agent is planning the run steps.")]
+            : planSteps(prompt);
           const session: StoredSession = {
             id: id(),
             title: prompt.length > 56 ? `${prompt.slice(0, 56)}…` : prompt,
@@ -459,7 +538,8 @@ export const makeRoutesLive = (projectDir: string = defaultProjectDir()) =>
             status: "running",
             simulated: !real,
             providerName: provider.name,
-            model: provider.model || "—",
+            model: chosenModel || provider.model || "—",
+            workspace: db.settings.workspace,
             createdAt: now(),
             updatedAt: now(),
             durationSec: 0,
@@ -476,12 +556,7 @@ export const makeRoutesLive = (projectDir: string = defaultProjectDir()) =>
                   testCase("Double submit is prevented"),
                 ],
             findings: [],
-            messages: [
-              { id: id(), role: "user", text: prompt, at: now() },
-              ...(planned.planNote
-                ? [{ id: id(), role: "agent" as const, text: planned.planNote, at: now() }]
-                : []),
-            ],
+            messages: [{ id: id(), role: "user", text: prompt, at: now() }],
             summary: "",
             ...(real ? { targetUrl: briefUrl.url } : {}),
             runMode: real ? "real" : "simulated",
@@ -494,7 +569,31 @@ export const makeRoutesLive = (projectDir: string = defaultProjectDir()) =>
             draft.sessions.unshift(structuredClone(session));
             return session;
           });
-          yield* engine.start(created.id);
+          // Background planning: update the steps (or drop the placeholder for
+          // programmed exploration), then start the run. A failed plan still
+          // starts the run with what the session already has.
+          const planner = registry.forProvider(planProvider);
+          yield* Effect.forkDetach(
+            Effect.gen(function* () {
+              const planned = yield* planner.plan(planProvider, prompt);
+              yield* store.mutate((draft) => {
+                const current = draft.sessions.find((s) => s.id === created.id);
+                if (!current) return;
+                if (planned.steps) current.steps = planned.steps;
+                else if (real) current.steps = [];
+                if (planned.planNote) {
+                  current.messages.push({
+                    id: id(),
+                    role: "agent",
+                    text: planned.planNote,
+                    at: now(),
+                  });
+                }
+                current.updatedAt = now();
+              });
+              yield* engine.start(created.id);
+            }).pipe(Effect.catchCause(() => Effect.logError("session planning failed"))),
+          );
           return yield* json(yield* checked(SessionSchema, publicSession(created)), 201);
         }),
       );
@@ -503,9 +602,42 @@ export const makeRoutesLive = (projectDir: string = defaultProjectDir()) =>
         Effect.gen(function* () {
           const db = yield* store.db;
           const sessionId = yield* param("id");
-          const session = db.sessions.find((s) => s.id === sessionId);
+          const session = db.sessions.find(
+            (s) => s.id === sessionId && inWorkspace(s, db.settings),
+          );
           if (!session) return yield* Effect.fail(notFound("session not found"));
           return yield* json(yield* checked(SessionSchema, publicSession(session)));
+        }),
+      );
+
+      yield* add("DELETE", "/api/sessions/:id", (req) =>
+        Effect.gen(function* () {
+          yield* readBody(req);
+          const sessionId = yield* param("id");
+          yield* store.mutate((draft) => {
+            const session = draft.sessions.find(
+              (s) => s.id === sessionId && inWorkspace(s, draft.settings),
+            );
+            if (!session) throw notFound("session not found");
+            // Nested rows (steps, test cases, findings, messages, logs) are
+            // deleted by the store's diff because they live under the session.
+            draft.sessions = draft.sessions.filter((s) => s.id !== sessionId);
+          });
+          // Best-effort: drop the preview video and screenshot of the run too.
+          const video = videoFilePath(dirname(store.dbFile), sessionId);
+          if (video) {
+            try {
+              unlinkSync(video);
+            } catch {
+              // No recording on disk (simulated run or already gone).
+            }
+          }
+          try {
+            unlinkSync(join(dirname(store.dbFile), "screenshots", `${sessionId}.png`));
+          } catch {
+            // No screenshot on disk.
+          }
+          return yield* json({ ok: true });
         }),
       );
 
@@ -515,9 +647,36 @@ export const makeRoutesLive = (projectDir: string = defaultProjectDir()) =>
         Effect.gen(function* () {
           const db = yield* store.db;
           const sessionId = yield* param("id");
-          const session = db.sessions.find((s) => s.id === sessionId);
+          const session = db.sessions.find(
+            (s) => s.id === sessionId && inWorkspace(s, db.settings),
+          );
           if (!session?.video) return yield* Effect.fail(notFound("video not found"));
           return makeVideoResponse(dirname(store.dbFile), sessionId, req.headers.range);
+        }),
+      );
+
+      // Screenshot of the run, stored next to the database (same guards as the
+      // video: workspace-scoped lookup, no path from the client).
+      yield* add("GET", "/api/sessions/:id/screenshot", () =>
+        Effect.gen(function* () {
+          const db = yield* store.db;
+          const sessionId = yield* param("id");
+          const session = db.sessions.find(
+            (s) => s.id === sessionId && inWorkspace(s, db.settings),
+          );
+          if (!session) return yield* Effect.fail(notFound("session not found"));
+          const file = join(dirname(store.dbFile), "screenshots", `${sessionId}.png`);
+          let info: ReturnType<typeof statSync> | null = null;
+          try {
+            info = statSync(file);
+          } catch {
+            info = null;
+          }
+          if (!info?.isFile()) return yield* Effect.fail(notFound("screenshot not found"));
+          return HttpServerResponse.uint8Array(readFileSync(file), {
+            contentType: "image/png",
+            headers: { "cache-control": "private, no-store" },
+          });
         }),
       );
 
@@ -532,7 +691,9 @@ export const makeRoutesLive = (projectDir: string = defaultProjectDir()) =>
             return yield* Effect.fail(badRequest(briefUrl.reason));
           }
           const session = yield* store.mutate((draft) => {
-            const found = draft.sessions.find((s) => s.id === sessionId);
+            const found = draft.sessions.find(
+              (s) => s.id === sessionId && inWorkspace(s, draft.settings),
+            );
             if (!found) throw notFound("session not found");
             found.messages.push({ id: id(), role: "user", text, at: now() });
             // A URL in the follow-up (re)targets a real run; a real session
@@ -570,7 +731,9 @@ export const makeRoutesLive = (projectDir: string = defaultProjectDir()) =>
           const tcId = yield* param("tcId");
           const body = yield* decodeBody(TestCaseBody, yield* readBody(req), "invalid status");
           const tc = yield* store.mutate((draft) => {
-            const session = draft.sessions.find((s) => s.id === sessionId);
+            const session = draft.sessions.find(
+              (s) => s.id === sessionId && inWorkspace(s, draft.settings),
+            );
             const found = session?.testCases.find((t) => t.id === tcId);
             if (!session || !found) throw notFound("test case not found");
             if (body.status !== undefined) found.status = body.status;
@@ -587,7 +750,9 @@ export const makeRoutesLive = (projectDir: string = defaultProjectDir()) =>
           const sessionId = yield* param("id");
           const body = yield* decodeBody(MetaBody, yield* readBody(req));
           const session = yield* store.mutate((draft) => {
-            const found = draft.sessions.find((s) => s.id === sessionId);
+            const found = draft.sessions.find(
+              (s) => s.id === sessionId && inWorkspace(s, draft.settings),
+            );
             if (!found) throw notFound("session not found");
             if (body.charter !== undefined) found.charter = body.charter;
             if (body.notes !== undefined) found.notes = body.notes;
@@ -606,7 +771,9 @@ export const makeRoutesLive = (projectDir: string = defaultProjectDir()) =>
           const title = (body.title ?? "").trim();
           if (!title) return yield* Effect.fail(badRequest("title is required"));
           const created = yield* store.mutate((draft) => {
-            const session = draft.sessions.find((s) => s.id === sessionId);
+            const session = draft.sessions.find(
+              (s) => s.id === sessionId && inWorkspace(s, draft.settings),
+            );
             if (!session) throw notFound("session not found");
             const f = finding(
               title,
@@ -630,7 +797,9 @@ export const makeRoutesLive = (projectDir: string = defaultProjectDir()) =>
         Effect.gen(function* () {
           const db = yield* store.db;
           const sessionId = yield* param("id");
-          const s = db.sessions.find((x) => x.id === sessionId);
+          const s = db.sessions.find(
+            (x) => x.id === sessionId && inWorkspace(x, db.settings),
+          );
           if (!s) return yield* Effect.fail(notFound("session not found"));
           const md = [
             `# ${mdInline(s.title)}`,
@@ -797,6 +966,17 @@ export const makeRoutesLive = (projectDir: string = defaultProjectDir()) =>
         }),
       );
 
+      yield* add("GET", "/api/providers/:id/models", () =>
+        Effect.gen(function* () {
+          const db = yield* store.db;
+          const providerId = yield* param("id");
+          const p = db.providers.find((x) => x.id === providerId);
+          if (!p) return yield* Effect.fail(notFound("provider not found"));
+          const models = yield* registry.forProvider(p).listModels(p);
+          return yield* json({ models });
+        }),
+      );
+
       yield* add("PUT", "/api/providers/:id", (req) =>
         Effect.gen(function* () {
           const providerId = yield* param("id");
@@ -859,12 +1039,28 @@ export const makeRoutesLive = (projectDir: string = defaultProjectDir()) =>
         Effect.gen(function* () {
           const body = yield* decodeBody(SettingsBody, yield* readBody(req));
           const settings = yield* store.mutate((draft) => {
-            draft.settings = {
-              name: body.name ?? draft.settings.name,
-              email: body.email ?? draft.settings.email,
-              workspace: body.workspace ?? draft.settings.workspace,
-              role: body.role ?? draft.settings.role,
-            };
+            const nextWorkspace = body.workspace?.trim();
+            draft.settings.name = body.name ?? draft.settings.name;
+            draft.settings.email = body.email ?? draft.settings.email;
+            draft.settings.role = body.role ?? draft.settings.role;
+            if (nextWorkspace && nextWorkspace !== draft.settings.workspace) {
+              const names = workspaceNames(draft.settings);
+              if (names.includes(nextWorkspace)) {
+                // Typing an existing workspace name switches to it.
+                draft.settings.workspace = nextWorkspace;
+              } else {
+                // A new name renames the current workspace; its sessions move.
+                const previous = draft.settings.workspace;
+                for (const s of draft.sessions) {
+                  if (!s.workspace || s.workspace === previous) s.workspace = nextWorkspace;
+                }
+                draft.settings.workspaces = names.map((n) =>
+                  n === previous ? nextWorkspace : n,
+                );
+                draft.settings.workspace = nextWorkspace;
+              }
+            }
+            draft.settings.workspaces = workspaceNames(draft.settings);
             return draft.settings;
           });
           return yield* json(yield* checked(SettingsSchema, settings));
@@ -974,11 +1170,13 @@ export const makeRoutesLive = (projectDir: string = defaultProjectDir()) =>
       yield* add("GET", "/api/quarantine", () =>
         Effect.gen(function* () {
           const db = yield* store.db;
-          const items = db.sessions.flatMap((s) =>
-            s.findings
-              .filter((f) => f.status === "quarantined")
-              .map((f) => ({ ...f, sessionId: s.id, sessionTitle: s.title })),
-          );
+          const items = db.sessions
+            .filter((s) => inWorkspace(s, db.settings))
+            .flatMap((s) =>
+              s.findings
+                .filter((f) => f.status === "quarantined")
+                .map((f) => ({ ...f, sessionId: s.id, sessionTitle: s.title })),
+            );
           return yield* json(items);
         }),
       );
@@ -987,7 +1185,7 @@ export const makeRoutesLive = (projectDir: string = defaultProjectDir()) =>
           const findingId = yield* param("id");
           const body = yield* decodeBody(FindingStatusBody, yield* readBody(req), "invalid status");
           const updated = yield* store.mutate((draft) => {
-            for (const s of draft.sessions) {
+            for (const s of draft.sessions.filter((x) => inWorkspace(x, draft.settings))) {
               const f = s.findings.find((x) => x.id === findingId);
               if (f) {
                 f.status = body.status;
@@ -1129,7 +1327,7 @@ export const makeRoutesLive = (projectDir: string = defaultProjectDir()) =>
             );
           const classification = body.classification as (typeof allowed)[number];
           const updated = yield* store.mutate((draft) => {
-            for (const s of draft.sessions) {
+            for (const s of draft.sessions.filter((x) => inWorkspace(x, draft.settings))) {
               const f = s.findings.find((x) => x.id === findingId);
               if (f) {
                 f.classification = classification as typeof f.classification;
@@ -1147,7 +1345,7 @@ export const makeRoutesLive = (projectDir: string = defaultProjectDir()) =>
           const findingId = yield* param("id");
           const body = yield* readBody(req);
           const result = yield* store.mutate((draft) => {
-            for (const s of draft.sessions) {
+            for (const s of draft.sessions.filter((x) => inWorkspace(x, draft.settings))) {
               const f = s.findings.find((x) => x.id === findingId);
               if (f) {
                 f.status = "resolved";
@@ -1177,7 +1375,8 @@ export const makeRoutesLive = (projectDir: string = defaultProjectDir()) =>
           const body = yield* readBody(req);
           const db = yield* store.db;
           const sessionId = typeof body.sessionId === "string" ? body.sessionId : null;
-          const sessions = sessionId ? db.sessions.filter((s) => s.id === sessionId) : db.sessions;
+          const scoped = db.sessions.filter((s) => inWorkspace(s, db.settings));
+          const sessions = sessionId ? scoped.filter((s) => s.id === sessionId) : scoped;
           if (sessionId && !sessions.length)
             return yield* Effect.fail(notFound("session not found"));
           const findings = sessions.flatMap((s) =>
@@ -1328,6 +1527,7 @@ export const makeRoutesLive = (projectDir: string = defaultProjectDir()) =>
             simulated: false,
             providerName: provider.name,
             model: provider.model || "—",
+            workspace: db.settings.workspace,
             createdAt: now(),
             updatedAt: now(),
             durationSec: 0,
@@ -1382,11 +1582,12 @@ export const makeRoutesLive = (projectDir: string = defaultProjectDir()) =>
       yield* add("GET", "/api/analytics", () =>
         Effect.gen(function* () {
           const db = yield* store.db;
+          const scoped = db.sessions.filter((s) => inWorkspace(s, db.settings));
           return yield* json(
             analytics({
               testRuns: db.testRuns ?? [],
-              findings: db.sessions.flatMap((s) => s.findings),
-              sessions: db.sessions,
+              findings: scoped.flatMap((s) => s.findings),
+              sessions: scoped,
             }),
           );
         }),

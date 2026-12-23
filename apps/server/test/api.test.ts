@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HttpRouter } from "effect/http";
@@ -77,9 +77,11 @@ describe("sessions contract", () => {
       prompt: "Explore the checkout and login flow",
       platform: "Web",
       mode: "Explore",
+      model: "test-model-1",
     });
     expect(created.status).toBe(201);
     expect(created.json.status).toBe("running");
+    expect(created.json.model).toBe("test-model-1");
     expect(created.json.simulated).toBe(true);
     expect(created.json.steps.length).toBeGreaterThan(3);
     expect(created.json.testCases).toHaveLength(4);
@@ -138,6 +140,37 @@ describe("sessions contract", () => {
     expect(invalid.json).toEqual({ error: "invalid status" });
   });
 
+  it("deletes a session and its nested rows", async () => {
+    const created = await call("POST", "/api/sessions", {
+      prompt: "Delete me",
+      platform: "Web",
+      mode: "Explore",
+    });
+    const sessionId = created.json.id as string;
+
+    const deleted = await call("DELETE", `/api/sessions/${sessionId}`);
+    expect(deleted.status).toBe(200);
+    expect(deleted.json).toEqual({ ok: true });
+    expect((await call("GET", `/api/sessions/${sessionId}`)).status).toBe(404);
+
+    const again = await call("DELETE", `/api/sessions/${sessionId}`);
+    expect(again.status).toBe(404);
+    expect(again.json).toEqual({ error: "session not found" });
+  });
+
+  it("serves the run screenshot only when the file exists", async () => {
+    const { json: sessions } = await call("GET", "/api/sessions");
+    const sessionId = sessions[0].id as string;
+    expect((await call("GET", `/api/sessions/${sessionId}/screenshot`)).status).toBe(404);
+
+    const shotDir = join(dir, "screenshots");
+    mkdirSync(shotDir, { recursive: true });
+    writeFileSync(join(shotDir, `${sessionId}.png`), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    const shot = await call("GET", `/api/sessions/${sessionId}/screenshot`);
+    expect(shot.status).toBe(200);
+    expect(shot.type).toContain("image/png");
+  });
+
   it("exports the Markdown report", async () => {
     const { json: sessions } = await call("GET", "/api/sessions");
     const report = await call("GET", `/api/sessions/${sessions[0].id}/report.md`);
@@ -188,11 +221,18 @@ describe("providers contract", () => {
     });
   });
 
+  it("lists a provider's models without exposing secrets", async () => {
+    const models = await call("GET", "/api/providers/simulated/models");
+    expect(models.status).toBe(200);
+    expect(models.json.models).toEqual(["simulated-v1"]);
+    expect((await call("GET", "/api/providers/nope/models")).status).toBe(404);
+  });
+
   it("detects CLI providers by absolute path as well as PATH name", async () => {
-    await call("PUT", "/api/providers/opencode", { command: "/bin/true" });
+    await call("PUT", "/api/providers/opencode", { command: process.execPath });
     const found = await call("POST", "/api/providers/opencode/test");
     expect(found.json.ok).toBe(true);
-    expect(found.json.detail).toContain("/bin/true");
+    expect(found.json.detail).toContain(process.execPath);
 
     await call("PUT", "/api/providers/opencode", {
       command: "/nonexistent/opencode",
@@ -238,6 +278,43 @@ describe("settings, checklist, rules, knowledge", () => {
     expect(entry.json.group).toBe("Engineering");
     const knowledge = await call("GET", "/api/knowledge");
     expect(knowledge.json[0].title).toBe("Environments");
+  });
+
+  it("scopes sessions per workspace and supports create/switch/delete", async () => {
+    const initial = await call("GET", "/api/workspaces");
+    expect(initial.status).toBe(200);
+    const base = initial.json.current as string;
+
+    const created = await call("POST", "/api/workspaces", { name: "second-ws" });
+    expect(created.status).toBe(201);
+    expect(created.json.current).toBe("second-ws");
+    expect((await call("GET", "/api/sessions")).json).toHaveLength(0);
+
+    const made = await call("POST", "/api/sessions", {
+      prompt: "Second workspace session",
+      platform: "Web",
+      mode: "Explore",
+    });
+    expect(made.json.workspace).toBe("second-ws");
+
+    const switched = await call("PUT", "/api/workspaces/active", { name: base });
+    expect(switched.json.current).toBe(base);
+    const sessions = (await call("GET", "/api/sessions")).json as { id: string }[];
+    expect(sessions.some((s) => s.id === made.json.id)).toBe(false);
+    expect(sessions.length).toBeGreaterThan(0);
+
+    // Cross-workspace access is a 404, not a leak.
+    expect((await call("GET", `/api/sessions/${made.json.id}`)).status).toBe(404);
+
+    // A workspace that still has sessions cannot be deleted.
+    expect((await call("DELETE", "/api/workspaces/second-ws")).status).toBe(400);
+
+    await call("PUT", "/api/workspaces/active", { name: "second-ws" });
+    expect((await call("DELETE", `/api/sessions/${made.json.id}`)).status).toBe(200);
+    await call("PUT", "/api/workspaces/active", { name: base });
+    expect((await call("DELETE", "/api/workspaces/second-ws")).status).toBe(200);
+    const final = await call("GET", "/api/workspaces");
+    expect(final.json.workspaces).not.toContain("second-ws");
   });
 
   it("unknown API routes keep the v1 404 shape", async () => {

@@ -1,4 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { type ReactNode, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ErrorBanner, ErrorProvider } from "./errors";
 import {
@@ -27,6 +29,15 @@ function jsonResponse(payload: unknown, ok = true, status = 200): Response {
 }
 
 type Handler = (url: string, init?: RequestInit) => Response | undefined;
+
+function QueryWrapper({ children }: { children: ReactNode }) {
+  const [client] = useState(
+    () => new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+  );
+  return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
+}
+
+const renderView = (ui: ReactNode) => render(ui, { wrapper: QueryWrapper });
 
 function stubFetch(handler: Handler) {
   const calls: { url: string; method: string; body?: string }[] = [];
@@ -164,7 +175,7 @@ describe("Tests view", () => {
       return undefined;
     });
 
-    render(
+    renderView(
       <ErrorProvider>
         <TestsView />
       </ErrorProvider>,
@@ -208,7 +219,7 @@ describe("Tests view", () => {
         });
       return undefined;
     });
-    render(
+    renderView(
       <ErrorProvider>
         <TestsView />
       </ErrorProvider>,
@@ -240,7 +251,7 @@ describe("Tests view", () => {
         return jsonResponse({ results: [{ id: "a", name: "Checkout", status: "pass" }] });
       return undefined;
     });
-    render(
+    renderView(
       <ErrorProvider>
         <TestsView />
       </ErrorProvider>,
@@ -266,7 +277,7 @@ describe("Tests view", () => {
 
   it("shows an honest empty state plus banner when the endpoint is not ready", async () => {
     stubFetch(() => undefined); // everything 404
-    render(
+    renderView(
       <ErrorProvider>
         <ErrorBanner />
         <TestsView />
@@ -295,7 +306,7 @@ describe("Schedules + Analytics + Feature map", () => {
       }
       return undefined;
     });
-    render(
+    renderView(
       <ErrorProvider>
         <SchedulesView />
       </ErrorProvider>,
@@ -331,7 +342,7 @@ describe("Schedules + Analytics + Feature map", () => {
           })
         : undefined,
     );
-    const { unmount } = render(
+    const { unmount } = renderView(
       <ErrorProvider>
         <AnalyticsView />
       </ErrorProvider>,
@@ -345,7 +356,7 @@ describe("Schedules + Analytics + Feature map", () => {
     unmount();
 
     stubFetch(() => undefined);
-    render(
+    renderView(
       <ErrorProvider>
         <ErrorBanner />
         <AnalyticsView />
@@ -355,19 +366,19 @@ describe("Schedules + Analytics + Feature map", () => {
     expect(await screen.findByRole("alert")).toBeTruthy();
   });
 
-  it("feature map falls back to the static honest map incl. belum tersedia reasons", async () => {
+  it("feature map falls back to the static honest map incl. not-available reasons", async () => {
     stubFetch(() => undefined);
-    render(
+    renderView(
       <ErrorProvider>
         <FeaturesView />
       </ErrorProvider>,
     );
     expect(await screen.findByText(/static feature map/)).toBeTruthy();
     expect(screen.getByText("Mobile testing")).toBeTruthy();
-    expect(screen.getByText(/Native iOS\/Android belum tersedia/)).toBeTruthy();
+    expect(screen.getByText(/Native iOS\/Android Not available/)).toBeTruthy();
     expect(screen.getByText(/no GitHub App is installed/)).toBeTruthy();
     expect(screen.getByText(/no inbox is provisioned/)).toBeTruthy();
-    expect(screen.getAllByText("Belum tersedia").length).toBeGreaterThanOrEqual(4);
+    expect(screen.getAllByText("Not available").length).toBeGreaterThanOrEqual(4);
   });
 
   it("feature map uses live status when the endpoint answers", async () => {
@@ -378,7 +389,7 @@ describe("Schedules + Analytics + Feature map", () => {
           ])
         : undefined,
     );
-    render(
+    renderView(
       <ErrorProvider>
         <FeaturesView />
       </ErrorProvider>,
@@ -407,7 +418,7 @@ describe("Finding triage", () => {
       return jsonResponse({ ok: true });
     });
     const reload = vi.fn(async () => {});
-    render(
+    renderView(
       <ErrorProvider>
         <FindingTriage
           sessionId="sess-1"
@@ -458,10 +469,10 @@ describe("Finding triage", () => {
     fireEvent.click(screen.getByRole("button", { name: /Propose triage fix/ }));
     expect(await screen.findByText(/click: Apply voucher/)).toBeTruthy();
     const applyBtn = screen.getByRole("button", {
-      name: /Setujui & terapkan/,
+      name: /Approve & apply/,
     }) as HTMLButtonElement;
     expect(applyBtn.disabled).toBe(true);
-    fireEvent.click(screen.getByLabelText(/Saya menyetujui penerapan/));
+    fireEvent.click(screen.getByLabelText(/I approve applying this change/));
     expect(applyBtn.disabled).toBe(false);
     fireEvent.click(applyBtn);
     await waitFor(() => expect(calls.some((c) => c.url.endsWith("/api/triage/apply"))).toBe(true));

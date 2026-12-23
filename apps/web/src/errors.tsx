@@ -79,11 +79,14 @@ export function ErrorBanner() {
   const { error, clearError } = useErrors();
   if (!error) return null;
   return (
-    <div className="error-banner" role="alert">
+    <div
+      className="mx-8 mt-4 px-3.5 py-2.5 rounded-md bg-red-tint text-[#8f1d20] border border-[#f3c2c4] flex items-start justify-between gap-3 max-[760px]:mx-4 max-[760px]:mt-3.5"
+      role="alert"
+    >
       <span>{error}</span>
       <button
         type="button"
-        className="error-dismiss"
+        className="text-inherit text-base leading-none px-0.5"
         aria-label="Dismiss error"
         onClick={clearError}
       >

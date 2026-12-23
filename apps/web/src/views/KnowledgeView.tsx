@@ -28,19 +28,26 @@ export function KnowledgeView() {
   }, [load]);
 
   return (
-    <div className="page">
+    <div className="mx-auto max-w-[964px] p-8 max-[760px]:px-4 max-[760px]:pt-[22px] max-[760px]:pb-8">
       <h1>Knowledge</h1>
-      <p className="lede">
+      <p className="mb-5 max-w-[600px] leading-[1.55] text-text-2">
         Product and engineering context read before each session. Record demo accounts by reference
         name only — never store real passwords here.
       </p>
-      <div className="suggest-grid">
+      <div className="mb-4 grid grid-cols-2 gap-3 max-[760px]:grid-cols-1">
         {(["Product", "Engineering"] as const).map((g) => (
-          <div className="card suggest" key={g}>
-            <span className="icon-tile">
+          <div
+            className="flex w-full min-w-0 flex-row items-start gap-3 rounded-card border border-border bg-surface px-4 py-[14px] text-left hover:bg-panel"
+            key={g}
+          >
+            <span
+              className={`grid size-7 flex-[0_0_28px] place-items-center rounded-md border-0 bg-transparent ${
+                g === "Engineering" ? "text-amber" : "text-green"
+              }`}
+            >
               <BookOpen size={16} strokeWidth={1.5} />
             </span>
-            <span className="suggest-text">
+            <span className="flex min-w-0 flex-col gap-[2px] [&_span]:overflow-hidden [&_span]:text-ellipsis [&_span]:whitespace-nowrap [&_span]:text-[12.5px] [&_span]:leading-[1.4] [&_span]:text-text-2 [&_strong]:text-sm [&_strong]:font-semibold [&_strong]:leading-[1.35]">
               <strong>{g}</strong>
               <span>{(entries ?? []).filter((e) => e.group === g).length} entries</span>
             </span>
@@ -48,7 +55,7 @@ export function KnowledgeView() {
         ))}
       </div>
       <form
-        className="card form-card"
+        className="mb-5 flex max-w-[672px] flex-col gap-3 rounded-card border border-border bg-surface px-[18px] py-4"
         onSubmit={async (e) => {
           e.preventDefault();
           const result = await run("Could not add the entry", () =>
@@ -59,18 +66,20 @@ export function KnowledgeView() {
           await load();
         }}
       >
-        <div className="form-2">
-          <label>
+        <div className="grid grid-cols-2 gap-3 max-[760px]:grid-cols-1">
+          <label className="flex flex-col gap-[5px] text-[13px] font-medium">
             Title
             <input
+              className="h-[38px] w-full min-w-0 rounded-md border border-border bg-surface px-[11px] py-2 text-text [font:inherit] placeholder:text-text-3"
               required
               value={form.title}
               onChange={(e) => setForm({ ...form, title: e.target.value })}
             />
           </label>
-          <label>
+          <label className="flex flex-col gap-[5px] text-[13px] font-medium">
             Group
             <select
+              className="h-[38px] w-full min-w-0 rounded-md border border-border bg-surface px-[11px] py-2 text-text [font:inherit] placeholder:text-text-3"
               value={form.group}
               onChange={(e) => setForm({ ...form, group: e.target.value })}
             >
@@ -79,21 +88,28 @@ export function KnowledgeView() {
             </select>
           </label>
         </div>
-        <label>
+        <label className="flex flex-col gap-[5px] text-[13px] font-medium">
           Note
           <textarea
+            className="w-full min-w-0 rounded-md border border-border bg-surface px-[11px] py-2 text-text [font:inherit] placeholder:text-text-3"
             rows={3}
             value={form.body}
             onChange={(e) => setForm({ ...form, body: e.target.value })}
           />
         </label>
-        <button className="btn-primary" type="submit">
+        <button
+          className="inline-flex h-9 items-center justify-center gap-[7px] self-start rounded-md bg-lime px-4 text-sm font-semibold text-black no-underline hover:bg-lime-hover"
+          type="submit"
+        >
           Add entry
         </button>
       </form>
       {(entries ?? []).map((e) => (
-        <div className="card rail-card" key={e.id}>
-          <span className="meta">{e.group}</span>
+        <div
+          className="mb-3 rounded-card border border-border bg-surface px-[18px] py-4 [&_p]:mb-[6px] [&_p]:text-[13px] [&_p:last-child]:mb-0"
+          key={e.id}
+        >
+          <span className="text-[12.5px] leading-[1.45] text-text-2">{e.group}</span>
           <h3>{e.title}</h3>
           <p>{e.body}</p>
         </div>

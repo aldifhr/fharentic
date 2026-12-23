@@ -223,7 +223,7 @@ describe("migration v2 -> v3", () => {
     const version = check
       .prepare(`SELECT value FROM meta WHERE key = 'schema_version'`)
       .get() as Record<string, unknown>;
-    expect(version.value).toBe("5");
+    expect(version.value).toBe("6");
     check.close();
 
     const second = ManagedRuntime.make(layerFor(file));

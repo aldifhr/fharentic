@@ -106,7 +106,7 @@ export const STATIC_FEATURES: FeatureInfo[] = [
     detail: "Playwright device-viewport emulation for web",
     status: "partial",
     reason:
-      "Native iOS/Android belum tersedia — needs a simulator/emulator and app builds, which this local tool does not provision.",
+      "Native iOS/Android Not available — needs a simulator/emulator and app builds, which this local tool does not provision.",
   },
   {
     id: "regression",
@@ -146,7 +146,7 @@ export const STATIC_FEATURES: FeatureInfo[] = [
     detail: "Cloud browser grid",
     status: "not-available",
     reason:
-      "Belum tersedia — runs execute in local Chromium only; there is no hosted infrastructure.",
+      "Not available — runs execute in local Chromium only; there is no hosted infrastructure.",
   },
   {
     id: "github-app",
@@ -154,14 +154,14 @@ export const STATIC_FEATURES: FeatureInfo[] = [
     detail: "Automatic PR triggers and checks",
     status: "not-available",
     reason:
-      "Belum tersedia — no GitHub App is installed; PR testing is started manually with a PR link + preview URL.",
+      "Not available — no GitHub App is installed; PR testing is started manually with a PR link + preview URL.",
   },
   {
     id: "otp-inbox",
     area: "Provisioned OTP inbox",
     detail: "Automatic email/SMS one-time codes",
     status: "not-available",
-    reason: "Belum tersedia — no inbox is provisioned; OTP codes are entered manually by Aldi.",
+    reason: "Not available — no inbox is provisioned; OTP codes are entered manually by Aldi.",
   },
   {
     id: "pr-posting",
@@ -169,7 +169,7 @@ export const STATIC_FEATURES: FeatureInfo[] = [
     detail: "Posting results to the pull request",
     status: "not-available",
     reason:
-      "Belum tersedia — the Markdown summary is copy-paste only; posting needs Aldi's explicit per-post approval.",
+      "Not available — the Markdown summary is copy-paste only; posting needs Aldi's explicit per-post approval.",
   },
 ];
 

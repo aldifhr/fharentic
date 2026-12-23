@@ -26,11 +26,13 @@ export function SettingsView({
   );
 
   return (
-    <div className="page settings-page">
-      <h1>Profile</h1>
-      <p className="lede">Your name and workspace, shown in the sidebar and on reports.</p>
+    <div className="mx-0 max-w-[834px] p-8 pt-10 max-[760px]:px-4 max-[760px]:pt-[22px] max-[760px]:pb-8">
+      <h1 className="text-[24px] max-[760px]:text-[22px]">Profile</h1>
+      <p className="mb-5 max-w-[600px] leading-[1.55] text-text-2">
+        Your name and workspace, shown in the sidebar and on reports.
+      </p>
       <form
-        className="card form-card"
+        className="mb-5 flex max-w-none flex-col gap-0 rounded-card border border-border bg-surface px-[18px] pb-4 pt-[6px]"
         onSubmit={async (e) => {
           e.preventDefault();
           const result = await run("Could not save settings", () => api.saveSettings(form));
@@ -41,30 +43,46 @@ export function SettingsView({
           savedTimer.current = setTimeout(() => setSaved(false), 2000);
         }}
       >
-        <label>
+        <label className="grid grid-cols-[minmax(0,1fr)_255px] items-center gap-4 border-b border-border py-3 text-sm font-medium max-[760px]:grid-cols-[minmax(0,1fr)] max-[760px]:gap-[6px]">
           Name
-          <input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
+          <input
+            className="h-[38px] w-full min-w-0 rounded-md border border-border bg-surface px-[11px] py-2 text-text [font:inherit] placeholder:text-text-3"
+            value={form.name}
+            onChange={(e) => setForm({ ...form, name: e.target.value })}
+          />
         </label>
-        <label>
+        <label className="grid grid-cols-[minmax(0,1fr)_255px] items-center gap-4 border-b border-border py-3 text-sm font-medium max-[760px]:grid-cols-[minmax(0,1fr)] max-[760px]:gap-[6px]">
           Email
           <input
+            className="h-[38px] w-full min-w-0 rounded-md border border-border bg-surface px-[11px] py-2 text-text [font:inherit] placeholder:text-text-3"
             type="email"
             value={form.email}
             onChange={(e) => setForm({ ...form, email: e.target.value })}
           />
         </label>
-        <label>
+        <label className="grid grid-cols-[minmax(0,1fr)_255px] items-center gap-4 border-b border-border py-3 text-sm font-medium max-[760px]:grid-cols-[minmax(0,1fr)] max-[760px]:gap-[6px]">
           Workspace
           <input
+            className="h-[38px] w-full min-w-0 rounded-md border border-border bg-surface px-[11px] py-2 text-text [font:inherit] placeholder:text-text-3"
             value={form.workspace}
             onChange={(e) => setForm({ ...form, workspace: e.target.value })}
           />
+          <span className="mt-2 text-[12.5px] text-text-3">
+            Active workspace. An existing name switches to it; a new name renames this one.
+          </span>
         </label>
-        <label>
+        <label className="grid grid-cols-[minmax(0,1fr)_255px] items-center gap-4 border-b border-border py-3 text-sm font-medium max-[760px]:grid-cols-[minmax(0,1fr)] max-[760px]:gap-[6px]">
           Role
-          <input value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value })} />
+          <input
+            className="h-[38px] w-full min-w-0 rounded-md border border-border bg-surface px-[11px] py-2 text-text [font:inherit] placeholder:text-text-3"
+            value={form.role}
+            onChange={(e) => setForm({ ...form, role: e.target.value })}
+          />
         </label>
-        <button className="btn-primary" type="submit">
+        <button
+          className="mt-[14px] inline-flex h-9 items-center justify-center gap-[7px] self-start rounded-md bg-lime px-4 text-sm font-semibold text-black no-underline hover:bg-lime-hover"
+          type="submit"
+        >
           {saved ? "Saved ✓" : "Save"}
         </button>
       </form>
@@ -116,30 +134,39 @@ function ProvidersSection() {
   return (
     <section aria-label="LLM providers" id="providers">
       <h2>LLM providers</h2>
-      <p className="lede">
+      <p className="mb-5 max-w-[600px] leading-[1.55] text-text-2">
         Swap the brain: a custom OpenAI-compatible endpoint, or a local CLI (OpenCode, Codex,
         Claude). API keys stay on this machine in <code>data/</code>, are never sent back to the
         browser in full, and never enter the repo.
       </p>
-      <div className="card list-card">
+      <div className="mb-4 rounded-card border border-border bg-surface px-[18px] py-[2px]">
         {providers.map((p) => (
-          <div className="list-row provider-row" key={p.id}>
-            <div className="list-main">
+          <div
+            className="flex min-h-[56px] flex-wrap items-center gap-[14px] border-b border-border py-[11px] last:border-b-0"
+            key={p.id}
+          >
+            <div className="flex min-w-[220px] flex-1 flex-col gap-px max-[760px]:min-w-[180px] [&_span]:text-[13px] [&_span]:leading-[1.4] [&_span]:text-text-2 [&_strong]:text-sm [&_strong]:font-semibold [&_strong]:leading-[1.4]">
               <strong>
                 {p.name}
-                {activeId === p.id && <span className="seed-tag">active</span>}
+                {activeId === p.id && (
+                  <span className="ml-2 rounded-md border border-border bg-paper px-[6px] text-[11px] font-semibold text-text-2 [vertical-align:2px]">
+                    active
+                  </span>
+                )}
               </strong>
               <span>{statusOf(p)}</span>
-              <span className="meta mono">
+              <span className="font-mono text-[12.5px] leading-[1.45] text-text-2">
                 {p.kind === "custom" ? `${p.baseUrl} · ${p.model}` : p.model || p.command}
                 {p.kind === "custom" && (p.apiKeySet ? " · key ••••••••" : " · no key")}
               </span>
-              {testResult[p.id] && <span className="test-result">{testResult[p.id]}</span>}
+              {testResult[p.id] && (
+                <span className="text-[12.5px] font-medium text-green">{testResult[p.id]}</span>
+              )}
             </div>
-            <div className="row-gap">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                className="btn-ghost"
+                className="inline-flex h-9 items-center justify-center gap-[6px] rounded-md border border-border bg-surface px-[14px] text-[13.5px] font-medium text-text no-underline hover:bg-paper"
                 onClick={async () => {
                   setTestResult((prev) => ({ ...prev, [p.id]: "Testing…" }));
                   const result = await run("Provider test failed", () => api.testProvider(p.id));
@@ -160,7 +187,7 @@ function ProvidersSection() {
               {activeId !== p.id && (
                 <button
                   type="button"
-                  className="btn-ghost"
+                  className="inline-flex h-9 items-center justify-center gap-[6px] rounded-md border border-border bg-surface px-[14px] text-[13.5px] font-medium text-text no-underline hover:bg-paper"
                   onClick={async () => {
                     const result = await run("Could not switch provider", () =>
                       api.setActiveProvider(p.id),
@@ -174,7 +201,7 @@ function ProvidersSection() {
               {!p.builtin && (
                 <button
                   type="button"
-                  className="icon-btn"
+                  className="grid size-8 place-items-center rounded-md text-text-2 hover:bg-hover hover:text-text disabled:cursor-not-allowed disabled:opacity-[0.45] disabled:hover:bg-transparent disabled:hover:text-text-2"
                   aria-label={`Delete ${p.name}`}
                   onClick={async () => {
                     const result = await run("Could not delete the provider", () =>
@@ -195,7 +222,7 @@ function ProvidersSection() {
       </div>
 
       <form
-        className="card form-card"
+        className="mb-5 flex max-w-none flex-col gap-0 rounded-card border border-border bg-surface px-[18px] pb-4 pt-[6px]"
         onSubmit={async (e) => {
           e.preventDefault();
           const result = await run("Could not add the provider", () => api.addProvider(form));
@@ -204,37 +231,41 @@ function ProvidersSection() {
           await load();
         }}
       >
-        <h3>Add custom provider</h3>
-        <label>
+        <h3 className="pt-3">Add custom provider</h3>
+        <label className="grid grid-cols-[minmax(0,1fr)_255px] items-center gap-4 border-b border-border py-3 text-sm font-medium max-[760px]:grid-cols-[minmax(0,1fr)] max-[760px]:gap-[6px]">
           Name
           <input
+            className="h-[38px] w-full min-w-0 rounded-md border border-border bg-surface px-[11px] py-2 text-text [font:inherit] placeholder:text-text-3"
             required
             value={form.name}
             placeholder="e.g. 9Router local"
             onChange={(e) => setForm({ ...form, name: e.target.value })}
           />
         </label>
-        <label>
+        <label className="grid grid-cols-[minmax(0,1fr)_255px] items-center gap-4 border-b border-border py-3 text-sm font-medium max-[760px]:grid-cols-[minmax(0,1fr)] max-[760px]:gap-[6px]">
           Model
           <input
+            className="h-[38px] w-full min-w-0 rounded-md border border-border bg-surface px-[11px] py-2 text-text [font:inherit] placeholder:text-text-3"
             required
             value={form.model}
             placeholder="e.g. gpt-4o-mini"
             onChange={(e) => setForm({ ...form, model: e.target.value })}
           />
         </label>
-        <label>
+        <label className="grid grid-cols-[minmax(0,1fr)_255px] items-center gap-4 border-b border-border py-3 text-sm font-medium max-[760px]:grid-cols-[minmax(0,1fr)] max-[760px]:gap-[6px]">
           Base URL (OpenAI-compatible)
           <input
+            className="h-[38px] w-full min-w-0 rounded-md border border-border bg-surface px-[11px] py-2 text-text [font:inherit] placeholder:text-text-3"
             required
             value={form.baseUrl}
             placeholder="https://api.openai.com/v1"
             onChange={(e) => setForm({ ...form, baseUrl: e.target.value })}
           />
         </label>
-        <label>
+        <label className="grid grid-cols-[minmax(0,1fr)_255px] items-center gap-4 border-b border-border py-3 text-sm font-medium max-[760px]:grid-cols-[minmax(0,1fr)] max-[760px]:gap-[6px]">
           API key
           <input
+            className="h-[38px] w-full min-w-0 rounded-md border border-border bg-surface px-[11px] py-2 text-text [font:inherit] placeholder:text-text-3"
             type="password"
             value={form.apiKey}
             autoComplete="off"
@@ -242,7 +273,10 @@ function ProvidersSection() {
             onChange={(e) => setForm({ ...form, apiKey: e.target.value })}
           />
         </label>
-        <button className="btn-primary" type="submit">
+        <button
+          className="mt-[14px] inline-flex h-9 items-center justify-center gap-[7px] self-start rounded-md bg-lime px-4 text-sm font-semibold text-black no-underline hover:bg-lime-hover"
+          type="submit"
+        >
           Add provider
         </button>
       </form>
@@ -267,7 +301,7 @@ export function ProviderEdit({ p, reload }: { p: Provider; reload: () => Promise
     return (
       <button
         type="button"
-        className="btn-ghost"
+        className="inline-flex h-9 items-center justify-center gap-[6px] rounded-md border border-border bg-surface px-[14px] text-[13.5px] font-medium text-text no-underline hover:bg-paper"
         onClick={() => {
           reset();
           setApiKey("");
@@ -279,7 +313,7 @@ export function ProviderEdit({ p, reload }: { p: Provider; reload: () => Promise
     );
   return (
     <form
-      className="provider-edit"
+      className="flex basis-full flex-col gap-[10px] border-t border-border pt-3"
       onSubmit={async (e) => {
         e.preventDefault();
         const result = await run("Could not save the provider", () =>
@@ -296,22 +330,28 @@ export function ProviderEdit({ p, reload }: { p: Provider; reload: () => Promise
         await reload();
       }}
     >
-      <label>
+      <label className="grid grid-cols-[minmax(0,1fr)_255px] items-center gap-4 text-sm font-medium max-[760px]:grid-cols-[minmax(0,1fr)] max-[760px]:gap-[6px]">
         Model
-        <input value={form.model} onChange={(e) => setForm({ ...form, model: e.target.value })} />
+        <input
+          className="h-[38px] w-full min-w-0 rounded-md border border-border bg-surface px-[11px] py-2 text-text [font:inherit]"
+          value={form.model}
+          onChange={(e) => setForm({ ...form, model: e.target.value })}
+        />
       </label>
       {p.kind === "custom" && (
         <>
-          <label>
+          <label className="grid grid-cols-[minmax(0,1fr)_255px] items-center gap-4 text-sm font-medium max-[760px]:grid-cols-[minmax(0,1fr)] max-[760px]:gap-[6px]">
             Base URL
             <input
+              className="h-[38px] w-full min-w-0 rounded-md border border-border bg-surface px-[11px] py-2 text-text [font:inherit]"
               value={form.baseUrl}
               onChange={(e) => setForm({ ...form, baseUrl: e.target.value })}
             />
           </label>
-          <label>
+          <label className="grid grid-cols-[minmax(0,1fr)_255px] items-center gap-4 text-sm font-medium max-[760px]:grid-cols-[minmax(0,1fr)] max-[760px]:gap-[6px]">
             New API key
             <input
+              className="h-[38px] w-full min-w-0 rounded-md border border-border bg-surface px-[11px] py-2 text-text [font:inherit]"
               type="password"
               value={apiKey}
               autoComplete="off"
@@ -322,19 +362,27 @@ export function ProviderEdit({ p, reload }: { p: Provider; reload: () => Promise
         </>
       )}
       {p.kind === "cli" && (
-        <label>
+        <label className="grid grid-cols-[minmax(0,1fr)_255px] items-center gap-4 text-sm font-medium max-[760px]:grid-cols-[minmax(0,1fr)] max-[760px]:gap-[6px]">
           CLI command
           <input
+            className="h-[38px] w-full min-w-0 rounded-md border border-border bg-surface px-[11px] py-2 text-text [font:inherit]"
             value={form.command}
             onChange={(e) => setForm({ ...form, command: e.target.value })}
           />
         </label>
       )}
-      <div className="row-gap">
-        <button className="btn-primary" type="submit">
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          className="inline-flex h-9 items-center justify-center gap-[7px] rounded-md bg-lime px-4 text-sm font-semibold text-black no-underline hover:bg-lime-hover"
+          type="submit"
+        >
           Save
         </button>
-        <button className="btn-ghost" type="button" onClick={() => setOpen(false)}>
+        <button
+          className="inline-flex h-9 items-center justify-center gap-[6px] rounded-md border border-border bg-surface px-[14px] text-[13.5px] font-medium text-text no-underline hover:bg-paper"
+          type="button"
+          onClick={() => setOpen(false)}
+        >
           Cancel
         </button>
       </div>

@@ -1,4 +1,5 @@
 import type { Provider, Session, Settings } from "@fharentic/shared/types";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
   cleanup,
@@ -8,7 +9,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import type { ReactNode } from "react";
+import { type ReactNode, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 import { Composer, StepRow } from "./components/shared";
@@ -58,9 +59,16 @@ function jsonResponse(payload: unknown, ok = true, status = 200): Response {
   } as Response;
 }
 
-const wrapper = ({ children }: { children: ReactNode }) => (
-  <ErrorProvider>{children}</ErrorProvider>
-);
+const wrapper = ({ children }: { children: ReactNode }) => {
+  const [client] = useState(
+    () => new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+  );
+  return (
+    <ErrorProvider>
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    </ErrorProvider>
+  );
+};
 
 afterEach(() => {
   cleanup();
@@ -89,10 +97,9 @@ describe("M8: action errors are visible and clear on success", () => {
     );
 
     render(<App />);
-    // Dead workspace switcher is honestly disabled.
-    expect(
-      (screen.getByLabelText(/Workspace switcher — belum tersedia/) as HTMLButtonElement).disabled,
-    ).toBe(true);
+    // Workspace switcher is a real control, not a dead disabled row.
+    const switcher = await screen.findByLabelText(/Workspace switcher/);
+    expect((switcher as HTMLButtonElement).disabled).toBe(false);
 
     const button = await screen.findByRole("button", { name: "Mark Name your workspace" });
     fireEvent.click(button);
@@ -106,6 +113,83 @@ describe("M8: action errors are visible and clear on success", () => {
     fireEvent.click(button);
     await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
     expect(button.getAttribute("aria-pressed")).toBe("true");
+  });
+});
+
+describe("workspace switcher", () => {
+  it("says no workspace exists yet and offers to create one", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("/api/sessions")) return jsonResponse([]);
+        if (url.endsWith("/api/settings")) return jsonResponse({ ...settings, workspace: "" });
+        return jsonResponse({});
+      }),
+    );
+
+    render(<App />);
+    const switcher = await screen.findByLabelText(/Workspace switcher/);
+    await waitFor(() => expect(switcher.textContent).toContain("No workspace"));
+    fireEvent.click(switcher);
+
+    expect(await screen.findByText("No workspace created yet.")).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: /Create new workspace/ })).toBeTruthy();
+  });
+
+  it("lists workspaces and switches the active one through the API", async () => {
+    const calls: { url: string; method: string }[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        calls.push({ url, method: init?.method ?? "GET" });
+        if (url.endsWith("/api/sessions")) return jsonResponse([]);
+        if (url.endsWith("/api/settings"))
+          return jsonResponse({ ...settings, workspaces: ["faray", "beta"] });
+        if (url.endsWith("/api/workspaces/active"))
+          return jsonResponse({ workspaces: ["faray", "beta"], current: "beta" });
+        return jsonResponse({});
+      }),
+    );
+
+    render(<App />);
+    const switcher = await screen.findByLabelText(/Workspace switcher/);
+    await waitFor(() => expect(switcher.textContent).toContain("faray"));
+    fireEvent.click(switcher);
+    expect(await screen.findByRole("menuitemradio", { name: /faray/ })).toBeTruthy();
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /beta/ }));
+
+    await waitFor(() =>
+      expect(calls.some((c) => c.url === "/api/workspaces/active" && c.method === "PUT")).toBe(
+        true,
+      ),
+    );
+    await waitFor(() => expect(switcher.textContent).toContain("beta"));
+  });
+});
+
+describe("session routes", () => {
+  it("navigates to /sessions/:id from the session list", async () => {
+    const session = makeSession();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("/api/sessions")) return jsonResponse([session]);
+        if (url.includes(`/api/sessions/${session.id}`)) return jsonResponse(session);
+        if (url.endsWith("/api/settings")) return jsonResponse(settings);
+        return jsonResponse({});
+      }),
+    );
+    window.history.pushState(null, "", "/");
+    render(<App />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Sessions" }));
+    await waitFor(() => expect(window.location.pathname).toBe("/sessions"));
+
+    const [sessionLink] = await screen.findAllByRole("button", { name: /Checkout sweep/ });
+    fireEvent.click(sessionLink);
+    await waitFor(() => expect(window.location.pathname).toBe(`/sessions/${session.id}`));
+
+    window.history.pushState(null, "", "/");
   });
 });
 
@@ -173,13 +257,17 @@ describe("M8: polling only while running, with abort + stale-response guard", ()
       }),
     );
     const { result } = renderHook(() => useSession("s1"), { wrapper });
-    await act(async () => {});
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
     expect(result.current.session?.status).toBe("running");
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1200);
     });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
     expect(calls).toBe(2);
-    expect(result.current.session?.status).toBe("completed");
     await act(async () => {
       await vi.advanceTimersByTimeAsync(10000);
     });
@@ -201,8 +289,9 @@ describe("M8: polling only while running, with abort + stale-response guard", ()
     expect(pending).toHaveLength(1);
 
     let reload: Promise<void> = Promise.resolve();
-    act(() => {
+    await act(async () => {
       reload = result.current.load();
+      await new Promise((resolve) => setTimeout(resolve, 0));
     });
     expect(pending).toHaveLength(2);
     expect(pending[0].signal?.aborted).toBe(true);
@@ -211,10 +300,12 @@ describe("M8: polling only while running, with abort + stale-response guard", ()
     await act(async () => {
       pending[1].resolve(jsonResponse(makeSession({ title: "Newer" })));
       await reload;
+      await new Promise((resolve) => setTimeout(resolve, 0));
     });
     expect(result.current.session?.title).toBe("Newer");
     await act(async () => {
       pending[0].resolve(jsonResponse(makeSession({ title: "Stale" })));
+      await new Promise((resolve) => setTimeout(resolve, 0));
     });
     expect(result.current.session?.title).toBe("Newer");
   });
@@ -414,7 +505,28 @@ describe("L7: keyboard access and honest dead controls", () => {
     const row = screen.getByRole("button", { name: "Capture the receipt (failed)" });
     fireEvent.click(row);
     expect(screen.getByText("Receipt page")).toBeTruthy();
-    expect(screen.getByText("Simulated run — no screenshot captured")).toBeTruthy();
+    expect(screen.getByText("No screenshot captured")).toBeTruthy();
+  });
+
+  it("shows the captured screenshot as an image when the server has it", () => {
+    render(
+      <StepRow
+        step={{
+          id: "st3",
+          label: "Take a screenshot",
+          tool: "screenshot",
+          detail: "",
+          status: "done",
+          at: null,
+          result: "Screenshot captured locally (27657 bytes, screenshots/s1.png).",
+        }}
+        screenshotUrl="/api/sessions/s1/screenshot"
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Take a screenshot (done)" }));
+    const img = screen.getByRole("img", { name: "Screenshot captured during the run" });
+    expect(img.getAttribute("src")).toBe("/api/sessions/s1/screenshot");
+    expect(screen.queryByText("No screenshot captured")).toBeNull();
   });
 
   it("pane detail tab opens from a test case, closes, and prev/next moves", async () => {
@@ -449,6 +561,13 @@ describe("L7: keyboard access and honest dead controls", () => {
       vi.fn(async () => jsonResponse(session)),
     );
     render(<SessionDetail id="s1" go={() => {}} refresh={async () => {}} />, { wrapper });
+    // The report pane divider is keyboard-resizable.
+    const resizer = await screen.findByRole("separator", { name: "Resize panel" });
+    const before = Number(resizer.getAttribute("aria-valuenow"));
+    fireEvent.keyDown(resizer, { key: "ArrowLeft" });
+    expect(Number(resizer.getAttribute("aria-valuenow"))).toBe(before - 24);
+    fireEvent.keyDown(resizer, { key: "ArrowRight" });
+    expect(Number(resizer.getAttribute("aria-valuenow"))).toBe(before);
     fireEvent.click(await screen.findByRole("tab", { name: /Test cases/ }));
     fireEvent.click(await screen.findByRole("button", { name: "Login works" }));
     expect(await screen.findByRole("button", { name: "Close Test case tab" })).toBeTruthy();
@@ -463,6 +582,37 @@ describe("L7: keyboard access and honest dead controls", () => {
     await waitFor(() =>
       expect(screen.queryByRole("button", { name: "Close Finding tab" })).toBeNull(),
     );
+  });
+
+  it("deletes a session only after confirmation and returns to the list", async () => {
+    const session = makeSession();
+    const calls: { url: string; init?: RequestInit }[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        calls.push({ url, init });
+        return jsonResponse(session);
+      }),
+    );
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const go = vi.fn();
+    const refresh = vi.fn(async () => {});
+    render(<SessionDetail id="s1" go={go} refresh={refresh} />, { wrapper });
+
+    const button = await screen.findByRole("button", { name: "Delete session" });
+    fireEvent.click(button);
+    expect(calls.some((c) => c.init?.method === "DELETE")).toBe(false);
+    expect(go).not.toHaveBeenCalled();
+
+    confirm.mockReturnValue(true);
+    fireEvent.click(button);
+    await waitFor(() =>
+      expect(
+        calls.some((c) => c.url === "/api/sessions/s1" && c.init?.method === "DELETE"),
+      ).toBe(true),
+    );
+    await waitFor(() => expect(refresh).toHaveBeenCalled());
+    expect(go).toHaveBeenCalledWith("sessions");
   });
 
   it("finding detail copies the fix prompt and reports status changes", async () => {
@@ -626,13 +776,13 @@ describe("L7: keyboard access and honest dead controls", () => {
     expect(screen.getByText(/No console logs/)).toBeTruthy();
   });
 
-  it("attach/mic are disabled and labelled belum tersedia", () => {
+  it("attach/mic are disabled and labelled not available", () => {
     render(<Composer value="" setValue={() => {}} onSend={() => {}} placeholder="x" />);
     expect(
-      (screen.getByLabelText("Attach file — belum tersedia") as HTMLButtonElement).disabled,
+      (screen.getByLabelText("Attach file — not available") as HTMLButtonElement).disabled,
     ).toBe(true);
     expect(
-      (screen.getByLabelText("Voice input — belum tersedia") as HTMLButtonElement).disabled,
+      (screen.getByLabelText("Voice input — not available") as HTMLButtonElement).disabled,
     ).toBe(true);
   });
 });

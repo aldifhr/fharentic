@@ -217,6 +217,24 @@ describe("H1 SSRF guard on custom provider URLs", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     });
 
+    /**
+     * Planning is asynchronous now: the session is created immediately and
+     * the plan note lands in a background fiber. Poll until it is stored.
+     */
+    const waitForPlanNote = async (sessionId: string): Promise<string> => {
+      let last = "";
+      for (let i = 0; i < 150; i++) {
+        const res = await call("GET", `/api/sessions/${sessionId}`);
+        last = (res.json.messages as { role: string; text: string }[])
+          .filter((m) => m.role === "agent")
+          .map((m) => m.text)
+          .join("\n");
+        if (last) return last;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      return last;
+    };
+
     it("creates under the opt-in, then test/plan are blocked without it", async () => {
       process.env.FHARENTIC_ALLOW_PRIVATE_PROVIDER_URLS = "1";
       const created = await call("POST", "/api/providers", {
@@ -244,7 +262,7 @@ describe("H1 SSRF guard on custom provider URLs", () => {
         body: { prompt: "Explore login", providerId },
       });
       expect(session.status).toBe(201);
-      const note = session.json.messages.at(-1)?.text ?? "";
+      const note = await waitForPlanNote(session.json.id);
       expect(note).toContain("SSRF policy");
       expect(note).not.toContain("HTTP");
 
@@ -271,7 +289,7 @@ describe("H1 SSRF guard on custom provider URLs", () => {
       const session = await call("POST", "/api/sessions", {
         body: { prompt: "Explore checkout", providerId },
       });
-      const note = session.json.messages.at(-1)?.text ?? "";
+      const note = await waitForPlanNote(session.json.id);
       expect(note).toContain("fell back to the simulated plan");
       expect(note).not.toContain("500");
       expect(note).not.toContain("secret");
@@ -382,7 +400,7 @@ describe("M7 commandExists", () => {
         commandExists("-a"),
         commandExists("--help"),
         commandExists("node; rm -rf /"),
-        commandExists("/bin/true"),
+        commandExists(process.execPath),
         commandExists("node"),
       ]),
     );

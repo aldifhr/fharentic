@@ -23,14 +23,18 @@ describe("api client", () => {
   it("encodeURIComponent's every id interpolated into a path", async () => {
     const calls = stubFetch();
     await api.session("a/b c#d");
+    await api.deleteSession("s/1");
     await api.deleteRule("x/y?z");
     await api.setTestCase("s/1", "tc 2", "pass");
     await api.updateProvider("p/1", { model: "m" });
+    await api.providerModels("p/1");
     expect(calls.map((c) => c.url)).toEqual([
       "/api/sessions/a%2Fb%20c%23d",
+      "/api/sessions/s%2F1",
       "/api/rules/x%2Fy%3Fz",
       "/api/sessions/s%2F1/test-cases/tc%202",
       "/api/providers/p%2F1",
+      "/api/providers/p%2F1/models",
     ]);
     expect(api.reportUrl("a/b")).toBe("/api/sessions/a%2Fb/report.md");
   });

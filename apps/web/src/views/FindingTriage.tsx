@@ -59,11 +59,12 @@ export function FindingTriage({
 
   return (
     <>
-      <h3 className="pane-section">Classification</h3>
-      <div className="row-gap">
-        <label className="status-select">
+      <h3 className="text-[15px] font-semibold mt-[22px] mb-2">Classification</h3>
+      <div className="flex gap-2 items-center flex-wrap">
+        <label className="inline-flex items-center gap-[7px] text-[13px] font-medium text-text-2">
           Classification
           <select
+            className="h-[29px] border border-border rounded-md bg-surface [font:inherit] text-[13px] px-2 text-text"
             aria-label="Finding classification"
             value={classification}
             onChange={async (e) => {
@@ -83,13 +84,18 @@ export function FindingTriage({
             ))}
           </select>
         </label>
-        <span className="meta">Reproduction: {reproductionLabel(finding)}</span>
-        {category && <span className="meta">Category: {category}</span>}
+        <span className="text-text-2 text-[12.5px] leading-[1.45]">
+          Reproduction: {reproductionLabel(finding)}
+        </span>
+        {category && (
+          <span className="text-text-2 text-[12.5px] leading-[1.45]">Category: {category}</span>
+        )}
       </div>
-      <div className="row-gap triage-actions">
-        <label className="wai-note">
+      <div className="flex gap-2 items-center flex-wrap mt-2.5">
+        <label className="flex flex-col gap-[5px] font-medium text-[13px] flex-[1_1_260px]">
           Working-as-intended note (optional, saved to knowledge)
           <input
+            className="[font-family:inherit] [font-size:inherit] [line-height:inherit] font-normal border border-border rounded-md px-[11px] py-2 bg-surface text-text h-[38px] min-w-0"
             value={waiNote}
             placeholder="Why this behavior is intended"
             onChange={(e) => setWaiNote(e.target.value)}
@@ -97,7 +103,7 @@ export function FindingTriage({
         </label>
         <button
           type="button"
-          className="btn-outline-sm"
+          className="inline-flex items-center gap-1.5 h-[29px] px-[11px] border border-border rounded-md bg-surface text-[13px] font-medium text-text no-underline whitespace-nowrap hover:bg-paper"
           onClick={async () => {
             const result = await run("Could not mark working as intended", () =>
               api.workingAsIntended(finding.id, waiNote),
@@ -109,7 +115,7 @@ export function FindingTriage({
         </button>
         <button
           type="button"
-          className="btn-outline-sm"
+          className="inline-flex items-center gap-1.5 h-[29px] px-[11px] border border-border rounded-md bg-surface text-[13px] font-medium text-text no-underline whitespace-nowrap hover:bg-paper"
           disabled={busy}
           onClick={() => void propose()}
         >
@@ -120,27 +126,42 @@ export function FindingTriage({
       {proposals !== null && (
         <div>
           {proposals.length === 0 ? (
-            <p className="pane-prose muted">
+            <p className="text-text-2 text-sm leading-[1.6] whitespace-pre-wrap [overflow-wrap:anywhere]">
               No fix was proposed for this session's failures. Nothing was changed.
             </p>
           ) : (
             proposals.map((proposal) => (
-              <div className="card triage-proposal" key={proposal.id}>
+              <div
+                className="bg-surface border border-border rounded-card flex flex-col gap-2 px-4 py-[14px] mt-3 items-start"
+                key={proposal.id}
+              >
                 <strong>{proposal.title}</strong>
-                {proposal.path && <span className="meta mono">{proposal.path}</span>}
-                {proposal.explanation && <p className="pane-prose">{proposal.explanation}</p>}
+                {proposal.path && (
+                  <span className="text-text-2 text-[12.5px] leading-[1.45] font-[ui-monospace,SFMono-Regular,Menlo,monospace]">
+                    {proposal.path}
+                  </span>
+                )}
+                {proposal.explanation && (
+                  <p className="text-text-2 text-sm leading-[1.6] whitespace-pre-wrap [overflow-wrap:anywhere]">
+                    {proposal.explanation}
+                  </p>
+                )}
                 {proposal.diff ? (
-                  <pre className="diff-block">{proposal.diff}</pre>
+                  <pre className="bg-paper border border-border rounded-md px-3.5 py-3 overflow-x-auto whitespace-pre-wrap [word-break:break-word] text-[12.5px] leading-[1.55]">
+                    {proposal.diff}
+                  </pre>
                 ) : proposal.content ? (
-                  <pre className="diff-block">{proposal.content}</pre>
+                  <pre className="bg-paper border border-border rounded-md px-3.5 py-3 overflow-x-auto whitespace-pre-wrap [word-break:break-word] text-[12.5px] leading-[1.55]">
+                    {proposal.content}
+                  </pre>
                 ) : null}
                 {applied[proposal.id] ? (
-                  <p className="meta" role="status">
+                  <p className="text-text-2 text-[12.5px] leading-[1.45]" role="status">
                     Applied after your approval.
                   </p>
                 ) : proposal.content ? (
                   <>
-                    <label className="approve-row">
+                    <label className="flex items-start gap-2 text-[13px] cursor-pointer [&_input]:mt-0.5">
                       <input
                         type="checkbox"
                         checked={Boolean(approved[proposal.id])}
@@ -148,21 +169,21 @@ export function FindingTriage({
                           setApproved((prev) => ({ ...prev, [proposal.id]: e.target.checked }))
                         }
                       />
-                      Saya menyetujui penerapan perubahan ini ke {proposal.path || "file tersebut"}
+                      I approve applying this change to {proposal.path || "this file"}
                     </label>
                     <button
                       type="button"
-                      className="btn-primary"
+                      className="inline-flex items-center gap-[7px] h-9 px-4 bg-lime text-black text-sm font-semibold rounded-md justify-center no-underline hover:bg-lime-hover"
                       disabled={!approved[proposal.id] || busy}
                       onClick={() => void apply(proposal)}
                     >
-                      Setujui &amp; terapkan
+                      Approve &amp; apply
                     </button>
                   </>
                 ) : (
-                  <p className="meta">
-                    Proposal ini hanya berupa diff tanpa isi file lengkap, jadi tidak bisa
-                    diterapkan otomatis dari sini.
+                  <p className="text-text-2 text-[12.5px] leading-[1.45]">
+                    This proposal is a diff without the full file contents, so it cannot be applied
+                    automatically from here.
                   </p>
                 )}
               </div>

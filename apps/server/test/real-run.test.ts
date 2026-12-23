@@ -268,7 +268,7 @@ describe("migration v3 -> v4", () => {
     const version = check.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get() as {
       value: string;
     };
-    expect(version.value).toBe("5");
+    expect(version.value).toBe("6");
     const tables = check.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as {
       name: string;
     }[];

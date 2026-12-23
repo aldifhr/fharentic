@@ -57,7 +57,7 @@ export const legacyCandidates = (dbFile: string): string[] => [
     : []),
 ];
 
-const SCHEMA_VERSION = 5;
+const SCHEMA_VERSION = 6;
 
 const DDL = [
   `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
@@ -75,7 +75,7 @@ const DDL = [
      updated_at TEXT NOT NULL, duration_sec REAL NOT NULL,
      charter TEXT NOT NULL, notes TEXT NOT NULL, script TEXT NOT NULL,
      summary TEXT NOT NULL, target_url TEXT, run_mode TEXT,
-     video_path TEXT, video_duration REAL)`,
+     video_path TEXT, video_duration REAL, workspace TEXT)`,
   `CREATE TABLE IF NOT EXISTS steps (
      id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id),
      idx INTEGER NOT NULL, label TEXT NOT NULL, detail TEXT NOT NULL,
@@ -112,7 +112,8 @@ const DDL = [
      title TEXT NOT NULL, body TEXT NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS settings (
      id INTEGER PRIMARY KEY CHECK (id = 1), name TEXT NOT NULL,
-     email TEXT NOT NULL, workspace TEXT NOT NULL, role TEXT NOT NULL)`,
+     email TEXT NOT NULL, workspace TEXT NOT NULL, role TEXT NOT NULL,
+     workspaces_json TEXT)`,
   `CREATE TABLE IF NOT EXISTS checklist (
      key TEXT PRIMARY KEY, checked INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS test_runs (
@@ -189,6 +190,7 @@ interface SessionRow {
   runMode: string | null;
   videoPath: string | null;
   videoDuration: number | null;
+  workspace: string | null;
 }
 interface StepRow {
   id: string;
@@ -333,6 +335,7 @@ const sessionRows = (db: StoredDb): SessionRow[] =>
     runMode: s.runMode ?? null,
     videoPath: s.videoPath ?? null,
     videoDuration: s.video ? s.video.durationSec : null,
+    workspace: s.workspace ?? null,
   }));
 const childRows = <R extends { id: string }>(
   db: StoredDb,
@@ -604,12 +607,12 @@ const persistDiff = (sql: SqlClient.SqlClient, prev: StoredDb | null, next: Stor
         yield* sql`INSERT INTO sessions
           (id, idx, title, prompt, platform, mode, status, simulated, provider_name,
            model, seed, created_at, updated_at, duration_sec, charter, notes,
-           script, summary, target_url, run_mode, video_path, video_duration)
+           script, summary, target_url, run_mode, video_path, video_duration, workspace)
           VALUES (${s.id}, ${s.idx}, ${s.title}, ${s.prompt}, ${s.platform}, ${s.mode},
                   ${s.status}, ${s.simulated}, ${s.providerName}, ${s.model}, ${s.seed},
                   ${s.createdAt}, ${s.updatedAt}, ${s.durationSec}, ${s.charter},
                   ${s.notes}, ${s.script}, ${s.summary}, ${s.targetUrl}, ${s.runMode},
-                  ${s.videoPath}, ${s.videoDuration})
+                  ${s.videoPath}, ${s.videoDuration}, ${s.workspace})
           ON CONFLICT(id) DO UPDATE SET idx = excluded.idx, title = excluded.title,
             prompt = excluded.prompt, platform = excluded.platform, mode = excluded.mode,
             status = excluded.status, simulated = excluded.simulated,
@@ -619,7 +622,8 @@ const persistDiff = (sql: SqlClient.SqlClient, prev: StoredDb | null, next: Stor
             charter = excluded.charter, notes = excluded.notes,
             script = excluded.script, summary = excluded.summary,
             target_url = excluded.target_url, run_mode = excluded.run_mode,
-            video_path = excluded.video_path, video_duration = excluded.video_duration`;
+            video_path = excluded.video_path, video_duration = excluded.video_duration,
+            workspace = excluded.workspace`;
       }
       for (const st of diff.steps.upsert) {
         yield* sql`INSERT INTO steps
@@ -725,11 +729,13 @@ const persistDiff = (sql: SqlClient.SqlClient, prev: StoredDb | null, next: Stor
             updated_at = excluded.updated_at`;
       }
       if (diff.settings) {
-        yield* sql`INSERT INTO settings (id, name, email, workspace, role)
+        yield* sql`INSERT INTO settings (id, name, email, workspace, role, workspaces_json)
           VALUES (1, ${diff.settings.name}, ${diff.settings.email},
-                  ${diff.settings.workspace}, ${diff.settings.role})
+                  ${diff.settings.workspace}, ${diff.settings.role},
+                  ${JSON.stringify(diff.settings.workspaces ?? [])})
           ON CONFLICT(id) DO UPDATE SET name = excluded.name, email = excluded.email,
-            workspace = excluded.workspace, role = excluded.role`;
+            workspace = excluded.workspace, role = excluded.role,
+            workspaces_json = excluded.workspaces_json`;
       }
       for (const [key, checked] of diff.checklist.upsert) {
         yield* sql`INSERT INTO checklist (key, checked) VALUES (${key}, ${checked ? 1 : 0})
@@ -906,6 +912,7 @@ const loadFromSql = (sql: SqlClient.SqlClient) =>
           providerName: str(r.provider_name),
           model: str(r.model),
           ...(r.seed === 1 ? { seed: true } : {}),
+          workspace: str(r.workspace),
           createdAt: str(r.created_at),
           updatedAt: str(r.updated_at),
           durationSec: num(r.duration_sec),
@@ -953,6 +960,19 @@ const loadFromSql = (sql: SqlClient.SqlClient) =>
         email: str(s?.email),
         workspace: str(s?.workspace),
         role: str(s?.role),
+        workspaces: (() => {
+          const current = str(s?.workspace);
+          try {
+            const parsed: unknown = JSON.parse(str(s?.workspaces_json) || "[]");
+            if (Array.isArray(parsed)) {
+              const names = parsed.filter((x): x is string => typeof x === "string" && !!x);
+              if (names.length) return current && !names.includes(current) ? [current, ...names] : names;
+            }
+          } catch {
+            // Fall through to the single-workspace default.
+          }
+          return current ? [current] : [];
+        })(),
       },
       checklist: Object.fromEntries(checklistRows.map((r) => [str(r.key), bool(r.checked)])),
       testRuns: testRunRowsSql.map((r) => ({
@@ -1082,6 +1102,28 @@ const migrate = (sql: SqlClient.SqlClient) =>
         }
       }
     });
+    // v6: multi-workspace. Sessions gain a workspace column and settings the
+    // full workspace list; existing sessions are stamped with the current
+    // workspace so nothing disappears from the UI after upgrading.
+    const addWorkspaceColumns = Effect.gen(function* () {
+      yield* addCloneColumns;
+      const sessionColumns = yield* sql<Row>`PRAGMA table_info(sessions)`;
+      if (!sessionColumns.some((c) => str(c.name) === "workspace")) {
+        yield* sql.unsafe(`ALTER TABLE sessions ADD COLUMN workspace TEXT`);
+      }
+      const settingsColumns = yield* sql<Row>`PRAGMA table_info(settings)`;
+      if (!settingsColumns.some((c) => str(c.name) === "workspaces_json")) {
+        yield* sql.unsafe(`ALTER TABLE settings ADD COLUMN workspaces_json TEXT`);
+      }
+      const settingsRow = (yield* sql<Row>`SELECT workspace, workspaces_json FROM settings WHERE id = 1`)[0];
+      const workspace = str(settingsRow?.workspace) || "my-workspace";
+      yield* sql`UPDATE sessions SET workspace = ${workspace}
+                 WHERE workspace IS NULL OR workspace = ''`;
+      if (!str(settingsRow?.workspaces_json)) {
+        yield* sql`UPDATE settings SET workspaces_json = ${JSON.stringify([workspace])}
+                   WHERE id = 1`;
+      }
+    });
     const migrations: { version: number; apply: Effect.Effect<void, unknown> }[] = [
       { version: 1, apply: ensureTablesAndSessionIdx },
       // v1 databases predate sessions.idx and the initialized flag; the
@@ -1090,12 +1132,13 @@ const migrate = (sql: SqlClient.SqlClient) =>
       { version: 3, apply: addStepToolingColumns },
       { version: 4, apply: addRealRunColumns },
       { version: 5, apply: addCloneColumns },
+      { version: 6, apply: addWorkspaceColumns },
     ];
     for (const migration of migrations) {
       if (migration.version > version) yield* migration.apply;
     }
     // Already-current databases: the column ensure is idempotent and cheap.
-    if (version === SCHEMA_VERSION) yield* addCloneColumns;
+    if (version === SCHEMA_VERSION) yield* addWorkspaceColumns;
     yield* sql`INSERT INTO meta (key, value) VALUES ('schema_version', ${String(SCHEMA_VERSION)})
                ON CONFLICT(key) DO UPDATE SET value = excluded.value`;
     const initialized = meta.some((m) => m.key === "initialized" && m.value === "1");
@@ -1151,7 +1194,9 @@ function readLegacy(dbFile: string): { db: StoredDb; file: string } | null {
       db.testRuns ??= [];
       db.schedules ??= [];
       db.quarantinedTestIds ??= [];
+      db.settings.workspaces ??= db.settings.workspace ? [db.settings.workspace] : ["my-workspace"];
       for (const session of db.sessions) {
+        session.workspace ||= db.settings.workspace || "my-workspace";
         session.runMode ??= session.simulated ? "simulated" : "real";
         session.video ??= null;
         session.consoleLogs ??= [];

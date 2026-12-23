@@ -1,4 +1,11 @@
-import type { KnowledgeEntry, Provider, Rule, Session, Settings } from "@fharentic/shared/types";
+import type {
+  KnowledgeEntry,
+  Provider,
+  Rule,
+  Session,
+  Settings,
+  WorkspaceList,
+} from "@fharentic/shared/types";
 import {
   type Analytics,
   type FeatureInfo,
@@ -42,13 +49,27 @@ export const api = {
   sessions: (signal?: AbortSignal) => req<Session[]>("/api/sessions", { signal }),
   session: (id: string, signal?: AbortSignal) =>
     req<Session>(`/api/sessions/${enc(id)}`, { signal }),
-  createSession: (prompt: string, platform: string, mode: string, providerId?: string) =>
+  sessionScreenshotUrl: (id: string) => `/api/sessions/${enc(id)}/screenshot`,
+  createSession: (prompt: string, platform: string, mode: string, providerId?: string, model?: string) =>
     req<Session>("/api/sessions", {
       method: "POST",
-      body: JSON.stringify({ prompt, platform, mode, providerId }),
+      body: JSON.stringify({ prompt, platform, mode, providerId, model }),
     }),
+  deleteSession: (id: string) => req(`/api/sessions/${enc(id)}`, { method: "DELETE" }),
+  workspaces: (signal?: AbortSignal) => req<WorkspaceList>("/api/workspaces", { signal }),
+  createWorkspace: (name: string) =>
+    req<WorkspaceList>("/api/workspaces", { method: "POST", body: JSON.stringify({ name }) }),
+  switchWorkspace: (name: string) =>
+    req<WorkspaceList>("/api/workspaces/active", {
+      method: "PUT",
+      body: JSON.stringify({ name }),
+    }),
+  deleteWorkspace: (name: string) =>
+    req<WorkspaceList>(`/api/workspaces/${enc(name)}`, { method: "DELETE" }),
   providers: (signal?: AbortSignal) =>
     req<{ providers: Provider[]; activeProviderId: string }>("/api/providers", { signal }),
+  providerModels: (id: string, signal?: AbortSignal) =>
+    req<{ models: string[] }>(`/api/providers/${enc(id)}/models`, { signal }),
   addProvider: (p: { name: string; baseUrl: string; model: string; apiKey: string }) =>
     req<Provider>("/api/providers", { method: "POST", body: JSON.stringify(p) }),
   updateProvider: (id: string, p: Record<string, string>) =>

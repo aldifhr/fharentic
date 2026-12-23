@@ -40,51 +40,62 @@ export function SchedulesView() {
   };
 
   return (
-    <div className="page">
+    <div className="mx-auto max-w-[964px] p-8 max-[760px]:px-4 max-[760px]:pt-[22px] max-[760px]:pb-8">
       <h1>Schedules</h1>
-      <p className="lede">
+      <p className="mb-5 max-w-[600px] leading-[1.55] text-text-2">
         Local regression schedules. They run on this machine while Fharentic is up — there is no
         hosted scheduler.
       </p>
-      <form className="card form-card" onSubmit={(e) => void submit(e)}>
-        <div className="form-2">
-          <label>
+      <form
+        className="mb-5 flex max-w-[672px] flex-col gap-3 rounded-card border border-border bg-surface px-[18px] py-4"
+        onSubmit={(e) => void submit(e)}
+      >
+        <div className="grid grid-cols-2 gap-3 max-[760px]:grid-cols-1">
+          <label className="flex flex-col gap-[5px] text-[13px] font-medium">
             Name
             <input
               required
+              className="h-[38px] w-full min-w-0 rounded-md border border-border bg-surface px-[11px] py-2 text-text [font:inherit] placeholder:text-text-3"
               value={form.name}
               placeholder="e.g. Nightly checkout regression"
               onChange={(e) => setForm({ ...form, name: e.target.value })}
             />
           </label>
-          <label>
+          <label className="flex flex-col gap-[5px] text-[13px] font-medium">
             Interval (minutes)
             <input
               required
               type="number"
               min={1}
+              className="h-[38px] w-full min-w-0 rounded-md border border-border bg-surface px-[11px] py-2 text-text [font:inherit] placeholder:text-text-3"
               value={form.intervalMinutes}
               onChange={(e) => setForm({ ...form, intervalMinutes: e.target.value })}
             />
           </label>
         </div>
-        <label>
+        <label className="flex flex-col gap-[5px] text-[13px] font-medium">
           Test IDs (comma-separated, empty = all saved tests)
           <input
+            className="h-[38px] w-full min-w-0 rounded-md border border-border bg-surface px-[11px] py-2 text-text [font:inherit] placeholder:text-text-3"
             value={form.testIds}
             placeholder="checkout-flow, auth-login"
             onChange={(e) => setForm({ ...form, testIds: e.target.value })}
           />
         </label>
-        <label className="approve-row">
+        <label className="flex cursor-pointer flex-col items-start gap-[5px] text-[13px] font-medium">
           <input
             type="checkbox"
+            className="mt-0.5 h-[38px] w-full min-w-0 rounded-md border border-border bg-surface px-[11px] py-2 text-text [font:inherit]"
             checked={form.enabled}
             onChange={(e) => setForm({ ...form, enabled: e.target.checked })}
           />
           Enabled
         </label>
-        <button className="btn-primary" type="submit" disabled={busy}>
+        <button
+          className="inline-flex h-9 items-center justify-center gap-[7px] self-start rounded-md bg-lime px-4 text-sm font-semibold text-black no-underline hover:bg-lime-hover"
+          type="submit"
+          disabled={busy}
+        >
           Add schedule
         </button>
       </form>
@@ -102,10 +113,13 @@ export function SchedulesView() {
           }
         />
       ) : (
-        <div className="card list-card">
+        <div className="mb-4 rounded-card border border-border bg-surface px-[18px] py-0.5">
           {schedules.map((s) => (
-            <div className="list-row" key={s.id}>
-              <div className="list-main">
+            <div
+              className="flex min-h-14 flex-wrap items-center gap-3.5 border-b border-border py-[11px] last:border-b-0"
+              key={s.id}
+            >
+              <div className="flex min-w-[220px] flex-1 flex-col gap-px max-[760px]:min-w-[180px] [&_span]:text-[13px] [&_span]:leading-[1.4] [&_span]:text-text-2 [&_strong]:text-sm [&_strong]:font-semibold [&_strong]:leading-[1.4]">
                 <strong>{s.name}</strong>
                 <span>
                   {s.intervalMinutes !== undefined
@@ -120,7 +134,7 @@ export function SchedulesView() {
               </div>
               <button
                 type="button"
-                className="icon-btn"
+                className="grid size-8 place-items-center rounded-md text-text-2 hover:bg-hover hover:text-text disabled:cursor-not-allowed disabled:opacity-[0.45] disabled:hover:bg-transparent disabled:hover:text-text-2"
                 aria-label={`Delete schedule ${s.name}`}
                 onClick={async () => {
                   const result = await run("Could not delete the schedule", () =>

@@ -152,6 +152,8 @@ export interface Session {
   providerName: string;
   model: string;
   seed?: boolean;
+  /** Workspace (project) this session belongs to. */
+  workspace?: string;
   createdAt: string;
   updatedAt: string;
   durationSec: number;
@@ -187,8 +189,16 @@ export interface KnowledgeEntry {
 export interface Settings {
   name: string;
   email: string;
+  /** Name of the active workspace (project). */
   workspace: string;
   role: string;
+  /** Every known workspace; `workspace` is the active one. */
+  workspaces?: string[];
+}
+/** GET/PUT /api/workspaces payload. */
+export interface WorkspaceList {
+  workspaces: string[];
+  current: string;
 }
 export interface Provider {
   id: string;
