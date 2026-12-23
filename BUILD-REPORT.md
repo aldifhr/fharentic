@@ -1,9 +1,10 @@
 # Fharentic v1 — build report (23 Dec 2026)
 
 Project baru ramping, web dulu (tanpa desktop/Electron), untuk kerja QA manual
-+ automation Aldi. Folder lokal: `~/workspace/fharentic` (sempat `fhara-app`,
-di-rename sebelum isi banyak). Repo tujuan `aldifhr/fharentic` masih kosong dan
-**belum di-push** — push sekali oleh parent sesudah verifikasi.
+
+- automation Aldi. Folder lokal: `~/workspace/fharentic` (sempat `fhara-app`,
+  di-rename sebelum isi banyak). Repo tujuan `aldifhr/fharentic` masih kosong dan
+  **belum di-push** — push sekali oleh parent sesudah verifikasi.
 
 ## Stack & struktur
 
@@ -113,3 +114,70 @@ di-rename sebelum isi banyak). Repo tujuan `aldifhr/fharentic` masih kosong dan
 2. Eksekusi CLI providers (spawn opencode/codex/claude, stream langkah).
 3. Screenshot evidence + upload, lalu auth bila mau dipakai di luar lokal.
 4. Desktop sesudah web stabil, sesuai keputusan Aldi.
+
+---
+
+## Update 23 Dec 2026 sore — monorepo + Effect + SQLite + Vitest/Biome/Knip
+
+Arahan Aldi: arsitektur `apps/server` + `apps/web`, React + effect.website,
+SQLite, lalu Vitest, Biome, Knip — semua digabung sebelum push sekali.
+
+### Struktur & stack baru
+
+- npm workspaces: `apps/web` (React 19 + Vite, proxy `/api` → :8787),
+  `apps/server` (Effect 4.2.1 persis: `effect`, `@effect/platform-node`,
+  `@effect/sql-sqlite-node` — semua dipin exact), `packages/shared`
+  (`@fharentic/shared/types` dipakai web + server; dipilih `packages/`
+  supaya types bersama jadi workspace package beneran, bukan folder lepas).
+- Server: HttpRouter `effect/http`, layanan Context/Layer (Store, RunEngine,
+  ProviderRegistry + satu Layer per provider: Simulated, Custom
+  OpenAI-compatible, OpenCode, Codex, Claude), error bertipe `ApiError`,
+  validasi request/response Effect Schema. Run tetap simulasi berlabel jujur;
+  CLI baru deteksi (nama PATH atau path absolut via `access(X_OK)` —
+  dipertahankan dari perbaikan sebelumnya), belum eksekusi.
+- SQLite pilihan: `@effect/sql-sqlite-node` (Effect SQL di atas
+  `node:sqlite` bawaan Node ≥22.5) — tanpa native build, sejalan Effect,
+  versi sejajar 4.2.1. `better-sqlite3` tidak dipakai karena butuh kompilasi
+  native dan keluar dari model Effect SQL. DB lokal
+  `apps/server/data/fharentic.db` (gitignored, `DATABASE_PATH` untuk override),
+  migrasi idempoten saat start. Tabel: sessions, steps, test_cases, findings,
+  messages, providers, rules, knowledge, settings, checklist, meta;
+  quarantine turunan status finding (+ view SQL `quarantine`). Impor sekali
+  dari `data/db.json` lama bila ada, selain itu seed. API key hanya di DB
+  lokal, tidak pernah di respons/repo.
+- Kontrak API ke web persis sama (endpoint + bentuk JSON v1); web tidak
+  berubah fitur/UI selain import types + ekstraksi logika murni ke
+  `apps/web/src/lib.ts` (checklist, format waktu/durasi, statistik report)
+  supaya bisa dites.
+
+### Gerbang kualitas
+
+- Vitest 5.1.2 (projects root: server node + web jsdom): 5 berkas tes,
+  22 tes lolos — store SQLite CRUD + restart + impor legacy, kontrak API
+  utama, lapisan provider (pemilihan, bentuk error, commandExists),
+  logika web + komponen Home (Testing Library, toggle checklist via API).
+- Biome 2.6.12: awal 88 error + 15 warning + 4 info (mayoritas format);
+  akhir `biome check` bersih 38 berkas. Perbaikan nyata termasuk
+  `type="button"` semua tombol non-submit, a11y scrim/palette/skeleton,
+  hapus `!important`. Pengecualian sempit dicatat: `noDescendingSpecificity`
+  mati hanya untuk `apps/web/src/styles.css` (stylesheet lama, urutan
+  selector disengaja), tiga `biome-ignore` beralasan (role group inline,
+  backdrop palette, `any` di helper tes API).
+- Knip 6.57.0: awal 12 export + 2 tipe tak terpakai; akhir bersih.
+  Yang mati di-unexport/dihapus (bukan stub fase berikut).
+
+### Verifikasi 23 Dec 2026 sore
+
+- Install bersih dari root (`npm ci`, 171 package), typecheck 3 workspace,
+  build (web Vite + server tsc), Vitest 22/22, Biome, Knip — semua lolos.
+- Smoke API sungguhan 31/31 cek (health, sessions CRUD+aksi, test-cases,
+  findings, report.md, providers CRUD+active+test termasuk path absolut
+  `/bin/true`, settings, checklist, rules, knowledge, quarantine, 404,
+  static web) di DB sementara hasil impor `db.json` lama; restart server →
+  data tetap (5/5 cek persistence). Mode dev (Vite 5173 + proxy) jalan.
+- Screenshot Home desktop 1440 + HP 390 headless Chromium: 0 error konsol,
+  0 overflow horizontal.
+  `~/workspace/proactivity/fharentic-monorepo-2026-12-23/`.
+- Batas: smoke memakai DB sementara (data Aldi tidak disentuh); CLI provider
+  belum dieksekusi; working set di memori + persist transaksional per
+  perubahan (single-user lokal).

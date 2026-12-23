@@ -1,5 +1,17 @@
 node_modules/
 dist/
+.env
+.env.*
+!.env.example
+*.tsbuildinfo
+.vite/
+
+# Local data: SQLite database and the legacy JSON store never enter the repo.
+*.db
+*.db-wal
+*.db-shm
+db.json
 data/*.json
 !data/.gitkeep
-*.tsbuildinfo
+apps/server/data/*
+!apps/server/data/.gitkeep

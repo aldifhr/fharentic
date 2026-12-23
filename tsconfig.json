@@ -1,9 +1,5 @@
 {
-  "compilerOptions": {
-    "target": "ES2022", "module": "ESNext", "moduleResolution": "bundler",
-    "jsx": "react-jsx", "strict": true, "skipLibCheck": true,
-    "forceConsistentCasingInFileNames": true, "isolatedModules": true,
-    "noEmit": true, "types": ["node", "vite/client"]
-  },
-  "include": ["src", "server", "shared", "vite.config.ts"]
+  "extends": "./tsconfig.base.json",
+  "files": [],
+  "references": [{ "path": "apps/web" }, { "path": "apps/server" }, { "path": "packages/shared" }]
 }

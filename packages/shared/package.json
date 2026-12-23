@@ -1,0 +1,12 @@
+{
+  "exports": {
+    "./types": "./src/types.ts"
+  },
+  "name": "@fharentic/shared",
+  "private": true,
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "type": "module",
+  "version": "0.2.0"
+}

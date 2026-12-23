@@ -1,29 +1,39 @@
 {
   "name": "fharentic",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
-  "description": "Fharentic — AI QA workspace (v1, simulated runs)",
+  "description": "Fharentic \u2014 AI QA workspace (v1, simulated runs). npm-workspaces monorepo: apps/web (React + Vite), apps/server (Effect + SQLite), packages/shared.",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
   "scripts": {
     "dev": "node scripts/dev.mjs",
-    "dev:web": "vite --port 5173",
-    "dev:api": "tsx watch server/index.ts",
-    "build": "tsc -b && vite build",
-    "start": "tsx server/index.ts",
-    "typecheck": "tsc -b"
-  },
-  "dependencies": {
-    "lucide-react": "^0.545.0",
-    "react": "^19.2.0",
-    "react-dom": "^19.2.0"
+    "dev:web": "npm run dev --workspace @fharentic/web",
+    "dev:api": "npm run dev --workspace @fharentic/server",
+    "build": "npm run build --workspace @fharentic/web && npm run build --workspace @fharentic/server",
+    "start": "npm run start --workspace @fharentic/server",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "vitest run",
+    "lint": "biome lint .",
+    "format": "biome format --write .",
+    "check": "biome check .",
+    "knip": "knip"
   },
   "devDependencies": {
+    "@biomejs/biome": "^2.6.12",
     "@types/node": "^24.5.2",
     "@types/react": "^19.1.13",
     "@types/react-dom": "^19.1.9",
     "@vitejs/plugin-react": "^5.0.3",
+    "knip": "^6.57.0",
     "tsx": "^4.20.5",
     "typescript": "~5.9.2",
-    "vite": "^7.1.7"
+    "vite": "^7.1.7",
+    "vitest": "^5.1.2"
+  },
+  "engines": {
+    "node": ">=22.5"
   }
 }
