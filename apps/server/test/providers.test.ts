@@ -50,7 +50,7 @@ describe("provider registry", () => {
     }
   });
 
-  it("custom planning failure falls back with an honest note", async () => {
+  it("custom planning to a private URL is SSRF-blocked and falls back honestly", async () => {
     const result = await run(
       Effect.gen(function* () {
         const registry = yield* ProviderRegistry;

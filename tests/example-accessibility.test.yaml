@@ -1,0 +1,9 @@
+fileType: fharentic/test/v1
+id: example-accessibility
+url: "{{ env.FHARENTIC_EXAMPLE_URL }}"
+description: Accessibility audit (axe-core WCAG 2.2 AA + keyboard walk)
+labels: [example, accessibility]
+mode: accessibility
+steps:
+  - accessibilityCheck:
+      failOnViolation: false

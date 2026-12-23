@@ -1,0 +1,1098 @@
+import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, join, resolve, sep } from "node:path";
+import type { ConsoleLog, Finding, NetworkLog, Step } from "@fharentic/shared/types";
+import { type Browser, chromium, type Locator, type Page } from "playwright-core";
+import { evidenceFinding, id, MASKED_VALUE, now, toolStep } from "./domain.js";
+
+/**
+ * Real Playwright run: Chromium against the http(s) URL named in the brief,
+ * with preview video (WebM), console and network capture, and honest
+ * programmed exploration when no LLM plan is available.
+ *
+ * Safety: only the URL from the brief is opened; file://, URL credentials
+ * and cloud-metadata endpoints are rejected (localhost/private targets are
+ * allowed only because the brief explicitly named them). Destructive
+ * actions (delete/pay/order/logout/…) are never clicked, passwords are
+ * typed only when the brief gives explicit credentials (masked in every
+ * log), and network capture stores method/url/status/duration only — never
+ * headers, bodies or cookies. Video/logs stay in the local data dir.
+ */
+
+const MAX_LOG_ENTRIES = 500;
+const ACTION_TIMEOUT_MS = 5_000;
+const NAV_TIMEOUT_MS = 15_000;
+const DEFAULT_TOTAL_TIMEOUT_MS = 90_000;
+
+// --- Brief URL extraction / validation ---------------------------------------
+
+export type BriefUrl =
+  { kind: "none" } | { kind: "ok"; url: string } | { kind: "blocked"; reason: string };
+
+const stripTrailingPunctuation = (raw: string): string => {
+  let out = raw.replace(/[.,;:!?]+$/, "");
+  // Drop a closing bracket only when it has no matching opener in the URL.
+  for (const [open, close] of [
+    ["(", ")"],
+    ["[", "]"],
+  ] as const) {
+    while (out.endsWith(close) && out.split(close).length > out.split(open).length) {
+      out = out.slice(0, -1).replace(/[.,;:!?]+$/, "");
+    }
+  }
+  return out;
+};
+
+const isMetadataHost = (hostname: string): boolean => {
+  const host = hostname
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.$/, "");
+  return (
+    host === "metadata.google.internal" ||
+    host === "metadata.google.com" ||
+    host.endsWith(".google.internal") ||
+    host === "169.254.169.254" ||
+    /^169\.254\.\d{1,3}\.\d{1,3}$/.test(host)
+  );
+};
+
+/** Validate one candidate target URL; localhost/private are allowed (explicit brief). */
+export function validateTargetUrl(
+  raw: string,
+): { ok: true; url: string } | { ok: false; reason: string } {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return { ok: false, reason: `not a valid URL: ${raw.slice(0, 120)}` };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { ok: false, reason: `only http(s) URLs can be run, got ${parsed.protocol}//` };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, reason: "URLs with embedded credentials are rejected" };
+  }
+  if (isMetadataHost(parsed.hostname)) {
+    return { ok: false, reason: "cloud metadata endpoints are rejected" };
+  }
+  return { ok: true, url: parsed.toString() };
+}
+
+/** First http(s) URL in the brief, or a blocked verdict for file:// etc. */
+export function extractBriefUrl(brief: string): BriefUrl {
+  const match = brief.match(/https?:\/\/[^\s"'<>]+/i);
+  if (match) {
+    const candidate = stripTrailingPunctuation(match[0]);
+    const verdict = validateTargetUrl(candidate);
+    return verdict.ok
+      ? { kind: "ok", url: verdict.url }
+      : { kind: "blocked", reason: verdict.reason };
+  }
+  if (/\bfile:\/\//i.test(brief)) {
+    return { kind: "blocked", reason: "file:// URLs are rejected; give an http(s) URL" };
+  }
+  return { kind: "none" };
+}
+
+/** Explicit credentials from the brief, if any. Password is never persisted. */
+export function extractCredentials(brief: string): { email?: string; password?: string } {
+  const email = brief.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/)?.[0];
+  const password = brief.match(
+    /(?:password|passwd|kata sandi)\s*(?:is|:|=)\s*["']?([^\s"',;]+)/i,
+  )?.[1];
+  return {
+    ...(email ? { email } : {}),
+    ...(password && password !== MASKED_VALUE ? { password } : {}),
+  };
+}
+
+// --- Safe-action planning (pure, unit-tested) --------------------------------
+
+const DESTRUCTIVE =
+  /\b(delete|remove|destroy|erase|pay|payment|purchase|buy now|place order|submit order|confirm order|checkout|check out|logout|log out|sign out|unsubscribe|deactivate|close account|cancel (account|subscription|order|membership)|transfer|withdraw|send money|approve payment|submit)\b/i;
+
+/** A click label we must never press during exploration. "Sign In"/"Search" stay allowed. */
+export function isDestructiveLabel(label: string): boolean {
+  const normalized = label.trim().toLowerCase();
+  if (
+    /^(sign in|log in|login|search|apply|filter|add to cart|view|open|continue|next|back)$/.test(
+      normalized,
+    )
+  ) {
+    return false;
+  }
+  return DESTRUCTIVE.test(normalized);
+}
+
+export interface InventoryElement {
+  /** Index in the page-wide interactive-element selector list. */
+  index: number;
+  kind: "link" | "button" | "input";
+  label: string;
+  inputType?: string;
+  name?: string;
+  placeholder?: string;
+  href?: string;
+}
+
+/** Safe example value for a field, or null to leave it alone. */
+export function fieldValueFor(
+  el: InventoryElement,
+  brief: string,
+): { value: string; display: string } | null {
+  const haystack = `${el.label} ${el.name ?? ""} ${el.placeholder ?? ""}`.toLowerCase();
+  const type = (el.inputType ?? "text").toLowerCase();
+  if (type === "password" || /password|kata sandi/.test(haystack)) {
+    const { password } = extractCredentials(brief);
+    return password ? { value: password, display: MASKED_VALUE } : null;
+  }
+  if (
+    [
+      "hidden",
+      "checkbox",
+      "radio",
+      "file",
+      "date",
+      "time",
+      "color",
+      "range",
+      "submit",
+      "button",
+      "image",
+      "reset",
+    ].includes(type)
+  ) {
+    return null;
+  }
+  if (/card|cvv|cvc|otp|token|secret|pin\b/.test(haystack)) return null;
+  if (type === "email" || /e-?mail/.test(haystack)) {
+    return {
+      value: extractCredentials(brief).email ?? "qa@example.com",
+      display: extractCredentials(brief).email ?? "qa@example.com",
+    };
+  }
+  if (
+    type === "search" ||
+    /search|filter|cari/.test(haystack) ||
+    /^(q|query|keyword)$/.test(el.name ?? "")
+  ) {
+    const quoted = brief
+      .match(/"([^"]{1,60})"|'([^']{1,60})'/)
+      ?.slice(1)
+      .find(Boolean);
+    const value = quoted ?? "test";
+    return { value, display: value };
+  }
+  if (/user ?name/.test(haystack)) return { value: "qa_tester", display: "qa_tester" };
+  if (/\bname\b|nama/.test(haystack)) return { value: "QA Tester", display: "QA Tester" };
+  if (type === "tel" || /phone|telepon/.test(haystack)) return null;
+  if (type === "number" || /qty|quantity|jumlah/.test(haystack))
+    return { value: "1", display: "1" };
+  if (type === "url" || /website/.test(haystack)) return null;
+  if (type === "text" || type === "textarea") {
+    // Only fill text fields we can name; anonymous fields stay untouched.
+    return el.label.trim() ? { value: "QA test", display: "QA test" } : null;
+  }
+  return null;
+}
+
+/** Buttons/links safe to click: non-destructive, same-origin links only. */
+export function selectSafeClicks(
+  elements: InventoryElement[],
+  targetUrl: string,
+  limit = 3,
+): InventoryElement[] {
+  const origin = new URL(targetUrl).origin;
+  const seen = new Set<string>();
+  const scored = elements
+    .filter((el) => el.kind !== "input" && el.label.trim().length > 0)
+    .filter((el) => !isDestructiveLabel(el.label))
+    .filter((el) => {
+      if (el.kind !== "link" || !el.href) return true;
+      try {
+        const href = new URL(el.href, targetUrl);
+        return (href.protocol === "http:" || href.protocol === "https:") && href.origin === origin;
+      } catch {
+        return false;
+      }
+    })
+    .map((el) => {
+      const label = el.label.toLowerCase();
+      let score = el.kind === "button" ? 2 : 0;
+      if (
+        /sign in|log in|search|apply|filter|add to cart|continue|next|get started|view/.test(label)
+      )
+        score += 3;
+      return { el, score };
+    })
+    .sort((a, b) => b.score - a.score);
+  const out: InventoryElement[] = [];
+  for (const { el } of scored) {
+    const key = el.label.trim().toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(el);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+/** True when logs captured inside a step window carry error evidence. */
+export function hasProblemEvidence(
+  consoleLogs: readonly ConsoleLog[],
+  networkLogs: readonly NetworkLog[],
+): boolean {
+  return (
+    consoleLogs.some((l) => l.level === "error") ||
+    networkLogs.some((l) => l.status !== null && l.status >= 400)
+  );
+}
+
+/**
+ * Pre-validate an LLM-planned step list for real execution. Any unsafe step
+ * (destructive click, cross-origin navigate, password without explicit
+ * credentials) rejects the whole plan so the caller falls back to honest
+ * programmed exploration instead of executing half a plan.
+ */
+export function validatePlannedSteps(
+  steps: readonly Step[],
+  targetUrl: string,
+  brief: string,
+): { ok: true } | { ok: false; reason: string } {
+  const origin = new URL(targetUrl).origin;
+  for (const s of steps) {
+    const label = s.action ?? s.label;
+    if (s.tool === "click" && isDestructiveLabel(label.replace(/^click\s+/i, ""))) {
+      return { ok: false, reason: `planned step "${label}" is destructive` };
+    }
+    if (s.tool === "navigate" && s.target) {
+      const candidate = s.target.startsWith("http") ? s.target : `https://${s.target}`;
+      try {
+        if (new URL(candidate).origin !== origin) {
+          return { ok: false, reason: `planned navigate leaves the target origin: ${s.target}` };
+        }
+      } catch {
+        // Relative/path targets are fine.
+      }
+    }
+    if (
+      s.tool === "type" &&
+      /password/i.test(`${label} ${s.target ?? ""}`) &&
+      !extractCredentials(brief).password
+    ) {
+      return {
+        ok: false,
+        reason: "planned password typing has no explicit credentials in the brief",
+      };
+    }
+  }
+  return { ok: true };
+}
+
+// --- Chromium discovery --------------------------------------------------------
+
+const CHROMIUM_RELATIVE_PATHS = [
+  "chrome-headless-shell-linux64/chrome-headless-shell",
+  "chrome-linux/chrome",
+  "chrome-linux64/chrome",
+  "chrome-mac/Chromium.app/Contents/MacOS/Chromium",
+  "chrome-mac-arm64/Chromium.app/Contents/MacOS/Chromium",
+];
+
+/**
+ * executablePath discovery: $CHROMIUM_PATH, then the Playwright browser
+ * cache (~/.cache/ms-playwright/chromium*), else null (caller tries the
+ * "chrome" channel). Pure filesystem probe, no launch.
+ */
+export function findChromiumExecutable(
+  env: NodeJS.ProcessEnv = process.env,
+  home: string = homedir(),
+): string | null {
+  if (env.CHROMIUM_PATH && existsSync(env.CHROMIUM_PATH)) return env.CHROMIUM_PATH;
+  const cache = env.PLAYWRIGHT_BROWSERS_PATH ?? join(home, ".cache", "ms-playwright");
+  let dirs: string[] = [];
+  try {
+    dirs = readdirSync(cache)
+      .filter((d) => d.startsWith("chromium"))
+      .sort()
+      .reverse();
+  } catch {
+    return null;
+  }
+  for (const dir of dirs) {
+    for (const rel of CHROMIUM_RELATIVE_PATHS) {
+      const candidate = join(cache, dir, rel);
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+/** Video file for a session inside the data dir; traversal-proof. */
+export function videoFilePath(dataDir: string, sessionId: string): string | null {
+  if (!/^[A-Za-z0-9-]+$/.test(sessionId)) return null;
+  const dir = resolve(dataDir, "videos");
+  const file = resolve(dir, `${sessionId}.webm`);
+  return file.startsWith(dir + sep) ? file : null;
+}
+
+// --- Real run ------------------------------------------------------------------
+
+interface RealRunSnapshot {
+  steps: Step[];
+  consoleLogs: ConsoleLog[];
+  networkLogs: NetworkLog[];
+}
+export interface RealRunResult extends RealRunSnapshot {
+  status: "completed" | "failed";
+  findings: Finding[];
+  /** Local filename inside <dataDir>/videos, or null when no video was produced. */
+  videoPath: string | null;
+  videoDurationSec: number;
+  durationSec: number;
+  summary: string;
+  /** "planned" = LLM steps executed; "programmed" = built-in exploration. */
+  execution: "planned" | "programmed";
+  loadOk: boolean;
+  formSeen: boolean;
+  mainContentOk: boolean;
+}
+export interface RealRunOptions {
+  sessionId: string;
+  brief: string;
+  targetUrl: string;
+  /** Data dir; video lands in <dataDir>/videos/<sessionId>.webm (overwritten per run). */
+  dataDir: string;
+  plannedSteps?: readonly Step[] | null;
+  onProgress?: (snapshot: RealRunSnapshot) => Promise<void>;
+  totalTimeoutMs?: number;
+}
+
+const truncate = (text: string, max: number): string =>
+  text.length > max ? `${text.slice(0, max)}…` : text;
+
+const scrubUrl = (raw: string): string => {
+  try {
+    const url = new URL(raw);
+    for (const key of [...url.searchParams.keys()]) {
+      if (/token|password|secret|api[-_]?key|auth|session/i.test(key)) {
+        url.searchParams.set(key, MASKED_VALUE);
+      }
+    }
+    url.username = "";
+    url.password = "";
+    return truncate(url.toString(), 500);
+  } catch {
+    return truncate(raw, 500);
+  }
+};
+
+interface NetworkMeta {
+  resourceType: string;
+}
+
+export async function runRealExploration(options: RealRunOptions): Promise<RealRunResult> {
+  const { sessionId, brief, targetUrl, dataDir } = options;
+  const startedAt = Date.now();
+  const offset = () => Date.now() - startedAt;
+  const deadline = startedAt + (options.totalTimeoutMs ?? DEFAULT_TOTAL_TIMEOUT_MS);
+  const password = extractCredentials(brief).password;
+  const scrub = (text: string): string =>
+    password ? text.split(password).join(MASKED_VALUE) : text;
+
+  const steps: Step[] = [];
+  const consoleLogs: ConsoleLog[] = [];
+  const networkLogs: NetworkLog[] = [];
+  const networkMeta = new Map<string, NetworkMeta>();
+  let droppedLogs = 0;
+  let loadOk = false;
+  let formSeen = false;
+  let mainContentOk = false;
+  let videoError: string | null = null;
+
+  const planVerdict = options.plannedSteps?.length
+    ? validatePlannedSteps(options.plannedSteps, targetUrl, brief)
+    : null;
+  const execution: RealRunResult["execution"] = planVerdict?.ok ? "planned" : "programmed";
+  const fallbackNote =
+    planVerdict && !planVerdict.ok
+      ? `Planned steps were not executed (${planVerdict.reason}); programmed exploration ran instead.`
+      : null;
+
+  let lastFlush = 0;
+  const flush = async (force = false) => {
+    if (!options.onProgress) return;
+    if (!force && Date.now() - lastFlush < 750) return;
+    lastFlush = Date.now();
+    await options
+      .onProgress({
+        steps: structuredClone(steps),
+        consoleLogs: structuredClone(consoleLogs),
+        networkLogs: structuredClone(networkLogs),
+      })
+      .catch(() => undefined);
+  };
+
+  const pushConsole = (level: string, text: string) => {
+    if (consoleLogs.length >= MAX_LOG_ENTRIES) {
+      droppedLogs += 1;
+      return;
+    }
+    consoleLogs.push({
+      id: id(),
+      at: now(),
+      level,
+      text: truncate(scrub(text), 1_000),
+      offsetMs: offset(),
+    });
+    void flush();
+  };
+  const pushNetwork = (entry: Omit<NetworkLog, "id" | "at" | "offsetMs">, resourceType: string) => {
+    if (networkLogs.length >= MAX_LOG_ENTRIES) {
+      droppedLogs += 1;
+      return;
+    }
+    const log: NetworkLog = {
+      id: id(),
+      at: now(),
+      ...entry,
+      url: scrubUrl(entry.url),
+      offsetMs: Math.max(0, offset() - entry.durationMs),
+    };
+    networkLogs.push(log);
+    networkMeta.set(log.id, { resourceType });
+    void flush();
+  };
+
+  /** Run one labelled step, recording status/offset/problem from real evidence. */
+  const runStep = async (
+    action: string,
+    tool: Step["tool"],
+    detail: string,
+    target: string | undefined,
+    value: string | undefined,
+    fn: () => Promise<string>,
+  ): Promise<Step> => {
+    const step = toolStep(action, tool ?? "wait", {
+      detail,
+      ...(target !== undefined ? { target } : {}),
+      ...(value !== undefined ? { value } : {}),
+      status: "running",
+      offsetMs: offset(),
+    });
+    step.at = now();
+    steps.push(step);
+    await flush(true);
+    const consoleBefore = consoleLogs.length;
+    const networkBefore = networkLogs.length;
+    try {
+      step.result = truncate(scrub(await fn()), 1_000);
+      step.status = "done";
+    } catch (e) {
+      step.status = "failed";
+      step.result = truncate(
+        scrub(`Failed: ${e instanceof Error ? e.message.split("\n")[0] : String(e)}`),
+        1_000,
+      );
+    }
+    step.at = now();
+    step.problem =
+      step.status === "failed" ||
+      hasProblemEvidence(consoleLogs.slice(consoleBefore), networkLogs.slice(networkBefore));
+    await flush(true);
+    return step;
+  };
+
+  const finish = (
+    status: RealRunResult["status"],
+    videoPath: string | null,
+    extra = "",
+  ): RealRunResult => {
+    const durationSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+    const findings = buildFindings({
+      steps,
+      consoleLogs,
+      networkLogs,
+      networkMeta,
+      targetUrl,
+      loadOk,
+    });
+    const problems = steps.filter((s) => s.problem).length;
+    const summary =
+      `Real Playwright run (${execution === "planned" ? "planned steps executed" : "programmed exploration"}) ` +
+      `against ${targetUrl}: ${steps.length} steps (${problems} with problems), ` +
+      `${consoleLogs.length} console entries, ${networkLogs.length} network requests` +
+      `${droppedLogs ? ` (${droppedLogs} log entries dropped at the ${MAX_LOG_ENTRIES} cap)` : ""}, ` +
+      `${findings.length} finding(s) from captured evidence. ` +
+      (videoPath
+        ? `Preview video recorded locally (${durationSec}s).`
+        : `No preview video: ${videoError ?? "recording unavailable"}.`) +
+      (fallbackNote ? ` ${fallbackNote}` : "") +
+      (extra ? ` ${extra}` : "");
+    return {
+      status,
+      steps,
+      consoleLogs,
+      networkLogs,
+      findings,
+      videoPath,
+      videoDurationSec: videoPath ? durationSec : 0,
+      durationSec,
+      summary,
+      execution,
+      loadOk,
+      formSeen,
+      mainContentOk,
+    };
+  };
+
+  const host = new URL(targetUrl).host;
+  const videoDir = join(dataDir, "videos");
+  const recordDir = join(videoDir, `.record-${sessionId}`);
+  let browser: Browser | null = null;
+  let videoPath: string | null = null;
+
+  try {
+    mkdirSync(recordDir, { recursive: true });
+    const executablePath = findChromiumExecutable();
+    browser = await chromium.launch({
+      ...(executablePath ? { executablePath } : { channel: "chrome" }),
+      headless: true,
+      args: ["--no-sandbox"],
+    });
+  } catch (e) {
+    videoError = `Chromium launch failed: ${e instanceof Error ? e.message.split("\n")[0] : String(e)}`;
+    const step = toolStep(`Open ${host}`, "navigate", {
+      detail: `Load ${targetUrl} in Chromium.`,
+      target: targetUrl,
+      status: "failed",
+      offsetMs: offset(),
+      problem: true,
+      result: videoError,
+    });
+    step.at = now();
+    steps.push(step);
+    await flush(true);
+    return finish("failed", null);
+  }
+
+  try {
+    const context = await browser.newContext({
+      viewport: { width: 1280, height: 720 },
+      recordVideo: { dir: recordDir, size: { width: 1280, height: 720 } },
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(ACTION_TIMEOUT_MS);
+    page.on("console", (msg) => pushConsole(msg.type(), msg.text()));
+    page.on("pageerror", (err) => pushConsole("error", `Page error: ${err.message}`));
+    page.on("dialog", (dialog) => void dialog.dismiss().catch(() => undefined));
+    context.on("page", (popup) => {
+      if (popup !== page) void popup.close().catch(() => undefined);
+    });
+    const requestStarts = new Map<object, number>();
+    page.on("request", (req) => requestStarts.set(req, Date.now()));
+    page.on("response", (res) => {
+      const req = res.request();
+      const start = requestStarts.get(req) ?? Date.now();
+      requestStarts.delete(req);
+      pushNetwork(
+        {
+          method: req.method(),
+          url: res.url(),
+          status: res.status(),
+          durationMs: Math.max(0, Date.now() - start),
+        },
+        req.resourceType(),
+      );
+    });
+    page.on("requestfailed", (req) => {
+      const start = requestStarts.get(req) ?? Date.now();
+      requestStarts.delete(req);
+      pushNetwork(
+        {
+          method: req.method(),
+          url: req.url(),
+          status: null,
+          durationMs: Math.max(0, Date.now() - start),
+        },
+        req.resourceType(),
+      );
+    });
+    // Never let a redirect/click reach metadata or file URLs mid-run.
+    await page.route("**/*", async (route) => {
+      const url = route.request().url();
+      let blocked = false;
+      try {
+        const parsed = new URL(url);
+        blocked =
+          (parsed.protocol !== "http:" &&
+            parsed.protocol !== "https:" &&
+            parsed.protocol !== "data:" &&
+            parsed.protocol !== "blob:") ||
+          isMetadataHost(parsed.hostname);
+      } catch {
+        blocked = true;
+      }
+      if (blocked) await route.abort().catch(() => undefined);
+      else await route.continue().catch(() => undefined);
+    });
+
+    const inventory = async (): Promise<InventoryElement[]> =>
+      page.evaluate(() => {
+        const els = [
+          ...document.querySelectorAll("a, button, input, textarea, select, [role='button']"),
+        ];
+        const labelFor = (el: Element): string => {
+          const input = el as HTMLInputElement;
+          const aria = el.getAttribute("aria-label")?.trim();
+          if (aria) return aria;
+          if (input.id) {
+            const label = document.querySelector(`label[for="${CSS.escape(input.id)}"]`);
+            if (label?.textContent?.trim()) return label.textContent.trim();
+          }
+          const wrapping = el.closest("label")?.textContent?.trim();
+          if (wrapping) return wrapping;
+          return (
+            input.placeholder?.trim() ||
+            input.name?.trim() ||
+            (el.textContent ?? "").trim().replace(/\s+/g, " ").slice(0, 80)
+          );
+        };
+        return els.flatMap((el, index) => {
+          const rect = el.getBoundingClientRect();
+          const style = getComputedStyle(el);
+          if (
+            rect.width === 0 ||
+            rect.height === 0 ||
+            style.visibility === "hidden" ||
+            style.display === "none"
+          )
+            return [];
+          const tag = el.tagName.toLowerCase();
+          const input = el as HTMLInputElement;
+          if ((el as HTMLButtonElement).disabled) return [];
+          return [
+            {
+              index,
+              kind:
+                tag === "a"
+                  ? ("link" as const)
+                  : tag === "input" || tag === "textarea" || tag === "select"
+                    ? ("input" as const)
+                    : ("button" as const),
+              label: labelFor(el),
+              ...(tag === "input" ? { inputType: input.type || "text" } : {}),
+              ...(tag === "textarea" ? { inputType: "textarea" } : {}),
+              ...(input.name ? { name: input.name } : {}),
+              ...(input.placeholder ? { placeholder: input.placeholder } : {}),
+              ...(tag === "a" ? { href: (el as HTMLAnchorElement).href } : {}),
+            },
+          ];
+        });
+      });
+
+    const locatorFor = (el: InventoryElement): Locator =>
+      page.locator("a, button, input, textarea, select, [role='button']").nth(el.index);
+
+    const settle = async () => {
+      await page.waitForLoadState("networkidle", { timeout: 3_000 }).catch(() => undefined);
+      await page.waitForTimeout(400);
+    };
+
+    // 1. Open the target.
+    const openStep = await runStep(
+      `Open ${host}`,
+      "navigate",
+      `Load ${targetUrl} in Chromium (1280x720, video recording).`,
+      targetUrl,
+      undefined,
+      async () => {
+        const response = await page.goto(targetUrl, {
+          waitUntil: "domcontentloaded",
+          timeout: NAV_TIMEOUT_MS,
+        });
+        await settle();
+        const status = response?.status() ?? null;
+        loadOk = status !== null && status < 400;
+        const title = await page.title().catch(() => "");
+        if (!loadOk) throw new Error(`page responded ${status ?? "with no response"}`);
+        return `Loaded ${page.url()} (HTTP ${status})${title ? `, title "${truncate(title, 80)}"` : ""}.`;
+      },
+    );
+
+    if (openStep.status === "done" && Date.now() < deadline) {
+      if (execution === "planned" && options.plannedSteps) {
+        await executePlanned(page, options.plannedSteps, {
+          brief,
+          targetUrl,
+          runStep,
+          settle,
+          deadline,
+          markFormSeen: () => {
+            formSeen = true;
+          },
+          markMainOk: (ok) => {
+            mainContentOk = ok;
+          },
+        });
+      } else {
+        const elements = await inventory().catch(() => [] as InventoryElement[]);
+        formSeen = elements.some((el) => el.kind === "input");
+        const inputs = elements.filter((el) => el.kind === "input");
+        const fillable = inputs
+          .map((el) => ({ el, fill: fieldValueFor(el, brief) }))
+          .filter(
+            (x): x is { el: InventoryElement; fill: { value: string; display: string } } =>
+              x.fill !== null,
+          )
+          .slice(0, 3);
+        for (const { el, fill } of fillable) {
+          if (Date.now() >= deadline || steps.length >= 11) break;
+          const label = el.label.trim() || el.name || el.inputType || "field";
+          await runStep(
+            `Type into ${truncate(label, 40)}`,
+            "type",
+            `Fill the ${label} field with a safe example value.`,
+            `${el.inputType ? `input[type=${el.inputType}]` : "input"} (${label} field)`,
+            fill.display,
+            async () => {
+              await locatorFor(el).fill(fill.value, { timeout: ACTION_TIMEOUT_MS });
+              return `Field accepted the value${fill.display === MASKED_VALUE ? " (masked)" : ""}.`;
+            },
+          );
+        }
+        for (const el of selectSafeClicks(elements, targetUrl, 3)) {
+          if (Date.now() >= deadline || steps.length >= 10) break;
+          const beforeUrl = page.url();
+          await runStep(
+            `Click ${truncate(el.label.trim(), 40)}`,
+            "click",
+            `Press the ${el.label.trim()} ${el.kind} (non-destructive).`,
+            `${el.kind} (${el.label.trim()})`,
+            undefined,
+            async () => {
+              await locatorFor(el).click({ timeout: ACTION_TIMEOUT_MS });
+              await settle();
+              const after = page.url();
+              let note =
+                after !== beforeUrl
+                  ? `Navigated to ${scrubUrl(after)}.`
+                  : "Page responded in place.";
+              if (new URL(after).origin !== new URL(targetUrl).origin) {
+                await page.goBack({ timeout: ACTION_TIMEOUT_MS }).catch(() => undefined);
+                note += " Left the target origin, went back.";
+              }
+              return note;
+            },
+          );
+        }
+        await runStep(
+          "Check that the main content is visible",
+          "assert",
+          "Heading/main content renders with readable text.",
+          "main (Main content)",
+          undefined,
+          async () => {
+            const text = await page.evaluate(() => {
+              const main = document.querySelector("main") ?? document.body;
+              const heading = document.querySelector("h1")?.textContent?.trim() ?? "";
+              return { heading, length: (main?.textContent ?? "").trim().length };
+            });
+            mainContentOk = text.length > 0;
+            if (!mainContentOk) throw new Error("main content is empty");
+            return `Main content visible (${text.length} chars)${text.heading ? `, heading "${truncate(text.heading, 80)}"` : ""}.`;
+          },
+        );
+        await runStep(
+          "Check that no console or network errors occurred",
+          "assert",
+          "Console errors and 4xx/5xx responses captured so far count as problems.",
+          "browser (Console + network)",
+          undefined,
+          async () => {
+            const errors = consoleLogs.filter((l) => l.level === "error").length;
+            const failed = networkLogs.filter((l) => l.status !== null && l.status >= 400).length;
+            if (errors || failed) {
+              throw new Error(
+                `${errors} console error(s), ${failed} failed network request(s) captured`,
+              );
+            }
+            return "No console errors or failed network requests captured.";
+          },
+        );
+        if (Date.now() < deadline) {
+          await runStep(
+            "Scroll through the page",
+            "scroll",
+            "Scroll to the bottom and back to reveal below-the-fold content.",
+            "main",
+            undefined,
+            async () => {
+              const height = await page.evaluate(async () => {
+                window.scrollTo(0, document.body.scrollHeight);
+                await new Promise((r) => setTimeout(r, 350));
+                const h = document.body.scrollHeight;
+                window.scrollTo(0, 0);
+                return h;
+              });
+              return `Scrolled the full page (${height}px tall) and back to the top.`;
+            },
+          );
+        }
+      }
+    }
+
+    if (steps.length < 12) {
+      await runStep(
+        "Take a screenshot",
+        "screenshot",
+        "Capture the final state as evidence (stored locally with the video).",
+        "viewport",
+        undefined,
+        async () => {
+          const shotDir = join(dataDir, "screenshots");
+          mkdirSync(shotDir, { recursive: true });
+          const shot = join(shotDir, `${sessionId}.png`);
+          await page.screenshot({ path: shot, timeout: ACTION_TIMEOUT_MS });
+          return `Screenshot captured locally (${statSync(shot).size} bytes, screenshots/${basename(shot)}).`;
+        },
+      );
+    }
+
+    const video = page.video();
+    await context.close().catch(() => undefined);
+    if (video) {
+      try {
+        const recorded = await video.path();
+        const destination = videoFilePath(dataDir, sessionId);
+        if (destination && existsSync(recorded)) {
+          mkdirSync(videoDir, { recursive: true });
+          renameSync(recorded, destination);
+          videoPath = basename(destination);
+        } else {
+          videoError = "recorded video file was not produced";
+        }
+      } catch (e) {
+        videoError = `video finalize failed: ${e instanceof Error ? e.message.split("\n")[0] : String(e)}`;
+      }
+    } else {
+      videoError = "recordVideo is not supported by this Chromium build";
+    }
+  } catch (e) {
+    videoError ??= e instanceof Error ? e.message.split("\n")[0] : String(e);
+    if (!steps.length) {
+      const step = toolStep(`Open ${host}`, "navigate", {
+        detail: `Load ${targetUrl} in Chromium.`,
+        target: targetUrl,
+        status: "failed",
+        offsetMs: offset(),
+        problem: true,
+        result: `Failed: ${videoError}`,
+      });
+      step.at = now();
+      steps.push(step);
+    }
+  } finally {
+    await browser.close().catch(() => undefined);
+    rmSync(recordDir, { recursive: true, force: true });
+  }
+  await flush(true);
+  return finish(loadOk ? "completed" : "failed", videoPath);
+}
+
+type RunStepFn = (
+  action: string,
+  tool: Step["tool"],
+  detail: string,
+  target: string | undefined,
+  value: string | undefined,
+  fn: () => Promise<string>,
+) => Promise<Step>;
+
+/** Execute a pre-validated LLM plan with safe element mapping. */
+async function executePlanned(
+  page: Page,
+  planned: readonly Step[],
+  ctx: {
+    brief: string;
+    targetUrl: string;
+    runStep: RunStepFn;
+    settle: () => Promise<void>;
+    deadline: number;
+    markFormSeen: () => void;
+    markMainOk: (ok: boolean) => void;
+  },
+): Promise<void> {
+  const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const nameOf = (label: string, verb: RegExp) => label.replace(verb, "").trim();
+  for (const plannedStep of planned.slice(0, 10)) {
+    if (Date.now() >= ctx.deadline) break;
+    const label = plannedStep.action ?? plannedStep.label;
+    if (plannedStep.tool === "navigate") continue; // Open already ran.
+    const detail = plannedStep.detail || label;
+    if (plannedStep.tool === "type") {
+      const field = nameOf(label, /^type into\s+/i) || "field";
+      const isPassword = /password/i.test(`${label} ${plannedStep.target ?? ""}`);
+      const creds = extractCredentials(ctx.brief);
+      const value = isPassword
+        ? (creds.password ?? "")
+        : plannedStep.value && plannedStep.value !== MASKED_VALUE
+          ? plannedStep.value
+          : /e-?mail/i.test(field)
+            ? (creds.email ?? "qa@example.com")
+            : "QA test";
+      ctx.markFormSeen();
+      await ctx.runStep(
+        label,
+        "type",
+        detail,
+        plannedStep.target,
+        isPassword ? MASKED_VALUE : value,
+        async () => {
+          const byLabel = page.getByLabel(new RegExp(escapeRegExp(field), "i")).first();
+          const locator = (await byLabel.count())
+            ? byLabel
+            : page.getByPlaceholder(new RegExp(escapeRegExp(field), "i")).first();
+          await locator.fill(value, { timeout: ACTION_TIMEOUT_MS });
+          return "Field accepted the value.";
+        },
+      );
+    } else if (plannedStep.tool === "click") {
+      const name = nameOf(label, /^click\s+/i) || label;
+      await ctx.runStep(label, "click", detail, plannedStep.target, undefined, async () => {
+        const button = page
+          .getByRole("button", { name: new RegExp(escapeRegExp(name), "i") })
+          .first();
+        const locator = (await button.count())
+          ? button
+          : page.getByRole("link", { name: new RegExp(escapeRegExp(name), "i") }).first();
+        await locator.click({ timeout: ACTION_TIMEOUT_MS });
+        await ctx.settle();
+        if (new URL(page.url()).origin !== new URL(ctx.targetUrl).origin) {
+          await page.goBack({ timeout: ACTION_TIMEOUT_MS }).catch(() => undefined);
+          return "Left the target origin, went back.";
+        }
+        return `Clicked; now at ${page.url()}.`;
+      });
+    } else if (plannedStep.tool === "assert") {
+      await ctx.runStep(label, "assert", detail, plannedStep.target, undefined, async () => {
+        const body = await page.evaluate(() => (document.body?.textContent ?? "").trim());
+        ctx.markMainOk(body.length > 0);
+        const wanted = (plannedStep.target ?? "").replace(/^main\s*\(|\)$/gi, "").trim();
+        if (wanted && wanted.length > 2 && !body.toLowerCase().includes(wanted.toLowerCase())) {
+          throw new Error(`"${truncate(wanted, 60)}" was not found in the page text`);
+        }
+        if (!body) throw new Error("page body is empty");
+        return "Check passed against the live page text.";
+      });
+    } else if (plannedStep.tool === "scroll") {
+      await ctx.runStep(label, "scroll", detail, plannedStep.target, undefined, async () => {
+        await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+        await page.waitForTimeout(350);
+        await page.evaluate(() => window.scrollTo(0, 0));
+        return "Scrolled to the bottom and back.";
+      });
+    } else if (plannedStep.tool === "wait") {
+      await ctx.runStep(label, "wait", detail, plannedStep.target, undefined, async () => {
+        await ctx.settle();
+        return "Page settled.";
+      });
+    }
+    // screenshot/select/check planned steps: the final screenshot step covers evidence.
+  }
+}
+
+/** Findings from captured evidence only — never invented. */
+function buildFindings(input: {
+  steps: Step[];
+  consoleLogs: ConsoleLog[];
+  networkLogs: NetworkLog[];
+  networkMeta: Map<string, NetworkMeta>;
+  targetUrl: string;
+  loadOk: boolean;
+}): Finding[] {
+  const { steps, consoleLogs, networkLogs, networkMeta, targetUrl, loadOk } = input;
+  const repro = steps.map((s, i) => `${i + 1}. ${s.action ?? s.label}`).join("\n");
+  const findings: Finding[] = [];
+  const open = steps.find((s) => s.tool === "navigate");
+  if (!loadOk && open) {
+    findings.push(
+      evidenceFinding({
+        title: "Target page failed to load",
+        severity: "high",
+        area: "Navigation",
+        description: `Opening ${targetUrl} did not produce a successful page load.`,
+        repro,
+        expected: "The page loads with an HTTP status below 400.",
+        actual: open.result ?? "Navigation failed.",
+        evidence: `Step "${open.label}" at offset ${open.offsetMs ?? 0}ms of the preview video.`,
+      }),
+    );
+  }
+  const seenConsole = new Set<string>();
+  for (const log of consoleLogs) {
+    if (log.level !== "error" || seenConsole.has(log.text) || findings.length >= 8) continue;
+    seenConsole.add(log.text);
+    if (/^Failed to load resource/.test(log.text)) continue; // covered by network finding
+    findings.push(
+      evidenceFinding({
+        title: `Console error: ${truncate(log.text, 80)}`,
+        severity: log.text.startsWith("Page error:") ? "high" : "medium",
+        area: "Console",
+        description: "The page logged a console error during the real run.",
+        repro,
+        expected: "No console errors during the main flow.",
+        actual: log.text,
+        evidence: `Console entry at offset ${log.offsetMs}ms of the preview video.`,
+      }),
+    );
+    if (seenConsole.size >= 3) break;
+  }
+  const seenNetwork = new Set<string>();
+  for (const log of networkLogs) {
+    if (log.status === null || log.status < 400 || findings.length >= 8) continue;
+    let path = log.url;
+    try {
+      path = new URL(log.url).pathname;
+    } catch {
+      // keep raw
+    }
+    if (path.endsWith("/favicon.ico")) continue;
+    const resource = networkMeta.get(log.id)?.resourceType ?? "";
+    if (log.status < 500 && !["document", "xhr", "fetch", "script"].includes(resource)) continue;
+    const key = `${log.method} ${path} ${log.status}`;
+    if (seenNetwork.has(key)) continue;
+    seenNetwork.add(key);
+    findings.push(
+      evidenceFinding({
+        title: `${log.method} ${truncate(path, 80)} returned ${log.status}`,
+        severity: log.status >= 500 ? "high" : "medium",
+        area: "Network",
+        description: `A ${resource || "network"} request failed during the real run.`,
+        repro,
+        expected: "Requests in the main flow succeed (status below 400).",
+        actual: `${log.method} ${log.url} → ${log.status} in ${log.durationMs}ms.`,
+        evidence: `Network entry at offset ${log.offsetMs}ms of the preview video.`,
+      }),
+    );
+    if (seenNetwork.size >= 3) break;
+  }
+  for (const step of steps) {
+    if (step.status !== "failed" || step.tool !== "assert" || findings.length >= 8) continue;
+    if (/no console or network errors/.test(step.label)) continue; // covered above
+    findings.push(
+      evidenceFinding({
+        title: `Check failed: ${truncate(step.label.replace(/^Check that\s+/i, ""), 80)}`,
+        severity: "medium",
+        area: "Assertions",
+        description: "A planned check did not hold on the live page.",
+        repro,
+        expected: step.detail,
+        actual: step.result ?? "Check failed.",
+        evidence: `Step at offset ${step.offsetMs ?? 0}ms of the preview video.`,
+      }),
+    );
+  }
+  return findings;
+}

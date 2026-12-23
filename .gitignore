@@ -15,3 +15,11 @@ data/*.json
 !data/.gitkeep
 apps/server/data/*
 !apps/server/data/.gitkeep
+apps/server/data/videos/
+apps/server/data/screenshots/
+
+# Fharentic local run data: auth states, locator cache, baselines, videos.
+.fharentic/data/
+apps/server/data/auth/
+apps/server/data/baselines/
+apps/server/data/locator-cache.json

@@ -1,0 +1,31 @@
+# Copy to fharentic.config.yaml and adjust. Secrets are read from the
+# process environment by name; values never live in this file.
+fileType: fharentic/config/v1
+defaultEnvironment: local
+environments:
+  local:
+    baseUrl: http://127.0.0.1:5173
+    variables:
+      TEST_USER: qa@example.com
+    secrets: [TEST_PASSWORD]
+  staging:
+    baseUrl: https://staging.example.com
+    variables:
+      TEST_USER: qa@example.com
+    secrets: [TEST_PASSWORD]
+targets:
+  smoke:
+    environment: local
+    labels: [smoke]
+    viewport: { width: 1280, height: 720 }
+  mobile-web:
+    environment: local
+    viewport: { width: 390, height: 844 }
+    userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15"
+    locale: id-ID
+browser:
+  headless: true
+ai:
+  provider: simulated
+include: ["tests/**/*.test.yaml"]
+exclude: []

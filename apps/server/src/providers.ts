@@ -1,16 +1,20 @@
 import { execFile } from "node:child_process";
-import { access, constants } from "node:fs";
-import type { Step } from "@fharentic/shared/types";
+import { constants } from "node:fs";
+import { access, stat } from "node:fs/promises";
+import type { Step, StepTool } from "@fharentic/shared/types";
 import { Context, Effect, Layer } from "effect";
-import { type StoredProvider, step } from "./domain.js";
+import { maskedStepValue, type StoredProvider, step } from "./domain.js";
+import { fetchProvider, ProviderUrlError, readTextCapped } from "./provider-url.js";
 
 /**
  * LLM providers as Effect services, one layer per provider.
  *
- * v1 honesty: only step *planning* can call a real custom OpenAI-compatible
- * endpoint. Run execution is still simulated for every provider, and CLI
- * providers (OpenCode / Codex / Claude) only report whether their command
- * exists on this machine — no CLI execution is wired or claimed.
+ * Honesty: step *planning* can call a real custom OpenAI-compatible
+ * endpoint. Execution is a real Playwright run when the brief contains an
+ * http(s) URL (planned steps are mapped to safe browser actions, with a
+ * labelled programmed-exploration fallback), and a labelled simulation
+ * when it does not. CLI providers (OpenCode / Codex / Claude) only report
+ * whether their command exists — no CLI execution is wired or claimed.
  */
 
 interface PlanResult {
@@ -30,20 +34,39 @@ export interface LlmProvider {
 }
 
 /**
- * Bare name: look it up on PATH. Absolute path: check it is executable
- * (locally installed CLIs, e.g. OpenCode under ~/workspace/tools, are not
- * on PATH). Anything else is rejected.
+ * Bare name: look it up on PATH. Absolute path: check it is an executable
+ * file (locally installed CLIs, e.g. OpenCode under ~/workspace/tools, are
+ * not on PATH). Anything else — leading "-", directories, shell syntax,
+ * relative paths — is rejected (M7).
  */
+export const isValidCommand = (command: string): boolean =>
+  /^[A-Za-z0-9_][\w.-]*$/.test(command) || /^\/[\w./-]+$/.test(command);
+
+const isExecutableFile = async (path: string): Promise<boolean> => {
+  try {
+    const info = await stat(path);
+    if (!info.isFile()) return false;
+    await access(path, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 export const commandExists = (command: string): Effect.Effect<boolean> =>
-  Effect.callback<boolean>((resume) => {
-    if (/^[\w.-]+$/.test(command)) {
-      execFile("which", [command], { timeout: 3000 }, (err) => resume(Effect.succeed(!err)));
-    } else if (/^\/[\w./-]+$/.test(command)) {
-      access(command, constants.X_OK, (err) => resume(Effect.succeed(!err)));
-    } else {
-      resume(Effect.succeed(false));
-    }
-  });
+  Effect.tryPromise({
+    try: async () => {
+      if (!isValidCommand(command)) return false;
+      if (command.startsWith("/")) return isExecutableFile(command);
+      const found = await new Promise<string | null>((resolve) => {
+        execFile("which", ["--", command], { timeout: 3000 }, (err, stdout) =>
+          resolve(err ? null : stdout.trim().split("\n")[0] || null),
+        );
+      });
+      return found !== null && (await isExecutableFile(found));
+    },
+    catch: () => new Error("command check failed"),
+  }).pipe(Effect.catch(() => Effect.succeed(false)));
 
 const simulated: LlmProvider = {
   plan: () => Effect.succeed({ steps: null, planNote: "" }),
@@ -54,7 +77,7 @@ const planWithCustomProvider = (p: StoredProvider, prompt: string): Effect.Effec
   Effect.tryPromise({
     try: async () => {
       const base = p.baseUrl.replace(/\/+$/, "");
-      const res = await fetch(`${base}/chat/completions`, {
+      const res = await fetchProvider(`${base}/chat/completions`, {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -66,7 +89,7 @@ const planWithCustomProvider = (p: StoredProvider, prompt: string): Effect.Effec
             {
               role: "system",
               content:
-                'You plan QA exploratory testing. Reply ONLY with a JSON array of 5-7 objects {"label": string, "detail": string}.',
+                'You plan QA exploratory testing as explicit agent tooling steps. Reply ONLY with a JSON array of 6-10 objects {"label": string, "detail": string, "action": string, "tool": "navigate"|"type"|"click"|"assert"|"wait"|"scroll"|"screenshot"|"select"|"check", "target": string, "value": string}. Label steps like "Open example.com/login", "Type into Email", "Click Sign In", "Check that the dashboard is visible". Never put a real password in "value"; use "••••••••" for sensitive fields.',
             },
             { role: "user", content: prompt },
           ],
@@ -74,19 +97,54 @@ const planWithCustomProvider = (p: StoredProvider, prompt: string): Effect.Effec
         }),
         signal: AbortSignal.timeout(25_000),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = (await res.json()) as {
+      // Never surface the upstream status/body: it may describe an internal
+      // service the URL was pointed at (H1).
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => undefined);
+        throw new Error("provider request failed");
+      }
+      const data = JSON.parse(await readTextCapped(res)) as {
         choices?: { message?: { content?: string } }[];
       };
       const text = data.choices?.[0]?.message?.content ?? "";
       const match = text.match(/\[[\s\S]*\]/);
       if (!match) throw new Error("provider returned no step list");
-      const parsed = JSON.parse(match[0]) as { label: string; detail: string }[];
+      const parsed = JSON.parse(match[0]) as Record<string, unknown>[];
       if (!Array.isArray(parsed) || !parsed.length)
         throw new Error("provider returned an empty plan");
-      return parsed.slice(0, 10).map((x) => step(String(x.label), String(x.detail ?? "")));
+      const tools: readonly string[] = [
+        "navigate",
+        "type",
+        "click",
+        "assert",
+        "wait",
+        "scroll",
+        "screenshot",
+        "select",
+        "check",
+      ];
+      const fieldText = (v: unknown, max: number) =>
+        typeof v === "string" && v.trim() ? v.slice(0, max) : undefined;
+      const steps = parsed
+        .slice(0, 10)
+        .map((x) => {
+          const action = fieldText(x.action, 200) ?? fieldText(x.label, 200) ?? "";
+          const base = step(action, String(x.detail ?? "").slice(0, 1_000));
+          const tool = fieldText(x.tool, 20);
+          const withTooling: Step = {
+            ...base,
+            ...(tool && tools.includes(tool) ? { tool: tool as StepTool } : {}),
+            ...(fieldText(x.target, 500) ? { target: fieldText(x.target, 500) } : {}),
+            ...(fieldText(x.value, 500) ? { value: fieldText(x.value, 500) } : {}),
+          };
+          const value = maskedStepValue(withTooling);
+          return value === undefined ? withTooling : { ...withTooling, value };
+        })
+        .filter((x) => x.label.trim().length > 0);
+      if (!steps.length) throw new Error("provider returned an empty plan");
+      return steps;
     },
-    catch: (e) => (e instanceof Error ? e : new Error(String(e))),
+    catch: (e) => (e instanceof Error ? e : new Error("provider request failed")),
   });
 
 const custom: LlmProvider = {
@@ -95,12 +153,15 @@ const custom: LlmProvider = {
       ? planWithCustomProvider(provider, prompt).pipe(
           Effect.map((steps) => ({
             steps,
-            planNote: `Steps planned by ${provider.name} (${provider.model}). Execution is still simulated in v1.`,
+            planNote: `Steps planned by ${provider.name} (${provider.model}). With an http(s) URL in the brief they execute in a real browser; without one the run is simulated.`,
           })),
           Effect.catch((e) =>
             Effect.succeed({
               steps: null,
-              planNote: `Provider planning failed (${e.message}); fell back to the simulated plan.`,
+              planNote:
+                e instanceof ProviderUrlError
+                  ? `Provider URL blocked by the SSRF policy; fell back to the simulated plan. (${e.message})`
+                  : "Provider planning failed; fell back to the simulated plan.",
             }),
           ),
         )
@@ -109,34 +170,37 @@ const custom: LlmProvider = {
     Effect.tryPromise({
       try: async () => {
         const base = p.baseUrl.replace(/\/+$/, "");
-        const r = await fetch(`${base}/models`, {
+        const r = await fetchProvider(`${base}/models`, {
           headers: p.apiKey ? { authorization: `Bearer ${p.apiKey}` } : {},
           signal: AbortSignal.timeout(8000),
         });
+        const ok = r.ok;
+        await r.body?.cancel().catch(() => undefined);
         return {
-          ok: r.ok,
-          detail: r.ok
-            ? `Reached ${base}/models (HTTP ${r.status}).`
-            : `${base}/models answered HTTP ${r.status}.`,
+          ok,
+          detail: ok
+            ? "Provider endpoint is reachable."
+            : "Provider endpoint did not return a successful response.",
         };
       },
-      catch: (e) => (e instanceof Error ? e : new Error(String(e))),
+      catch: (e) => (e instanceof Error ? e : new Error("provider request failed")),
     }).pipe(
       Effect.catch((e) =>
         Effect.succeed({
           ok: false,
-          detail: `Could not reach ${p.baseUrl}: ${e.message}`,
+          detail:
+            e instanceof ProviderUrlError ? e.message : "Could not reach the provider endpoint.",
         }),
       ),
     ),
 };
 
-/** CLI provider: detection only in v1, execution is not wired. */
+/** CLI provider: detection only, CLI execution is not wired. */
 const cli = (): LlmProvider => ({
   plan: (provider) =>
     Effect.succeed({
       steps: null,
-      planNote: `${provider.name} CLI execution is not wired yet; this run is simulated.`,
+      planNote: `${provider.name} CLI execution is not wired yet; a URL brief runs programmed Playwright exploration, otherwise the run is simulated.`,
     }),
   test: (p) =>
     commandExists(p.command).pipe(

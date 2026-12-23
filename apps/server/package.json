@@ -3,7 +3,11 @@
     "@effect/platform-node": "4.2.1",
     "@effect/sql-sqlite-node": "4.2.1",
     "@fharentic/shared": "*",
-    "effect": "4.2.1"
+    "axe-core": "4.14.1",
+    "effect": "4.2.1",
+    "playwright-core": "1.66.1",
+    "tsx": "4.23.16",
+    "yaml": "2.9.1"
   },
   "name": "@fharentic/server",
   "private": true,
@@ -17,6 +21,9 @@
   "type": "module",
   "version": "0.2.0",
   "devDependencies": {
-    "vitest": "^5.1.2"
+    "vitest": "5.1.2"
+  },
+  "bin": {
+    "fharentic": "./bin/fharentic.mjs"
   }
 }

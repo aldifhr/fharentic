@@ -1,9 +1,9 @@
 {
   "dependencies": {
     "@fharentic/shared": "*",
-    "lucide-react": "^0.545.0",
-    "react": "^19.2.0",
-    "react-dom": "^19.2.0"
+    "lucide-react": "0.545.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
   },
   "name": "@fharentic/web",
   "private": true,
@@ -16,8 +16,8 @@
   "type": "module",
   "version": "0.2.0",
   "devDependencies": {
-    "@testing-library/react": "^16.3.3",
-    "jsdom": "^31.3.0",
-    "vitest": "^5.1.2"
+    "@testing-library/react": "16.3.3",
+    "jsdom": "31.3.0",
+    "vitest": "5.1.2"
   }
 }

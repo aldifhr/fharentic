@@ -1,0 +1,17 @@
+fileType: fharentic/module/v1
+id: login
+description: Sign in with the given credentials
+parameters:
+  - name: email
+    description: Test account email
+  - name: password
+    description: Test account password (pass via env templating, never commit it)
+steps:
+  - type:
+      label: Email
+      value: "{{ params.email }}"
+  - type:
+      label: Password
+      value: "{{ params.password }}"
+  - click: Sign In
+  - waitForUrlNotToMatch: login

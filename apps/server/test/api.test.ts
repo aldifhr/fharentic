@@ -145,7 +145,7 @@ describe("sessions contract", () => {
     expect(report.type).toContain("text/markdown");
     expect(report.text).toContain(`# ${sessions[0].title}`);
     expect(report.text).toContain("## Findings");
-    expect(report.text).toContain("Simulated run: yes (v1)");
+    expect(report.text).toContain("Run mode: simulated");
   });
 });
 
@@ -157,7 +157,7 @@ describe("providers contract", () => {
 
     const created = await call("POST", "/api/providers", {
       name: "Local LLM",
-      baseUrl: "http://127.0.0.1:9/v1",
+      baseUrl: "https://api.example.com/v1",
       model: "test-model",
       apiKey: "test-api-key-value",
     });
@@ -210,7 +210,7 @@ describe("settings, checklist, rules, knowledge", () => {
 
     const checklist = await call("PUT", "/api/checklist", {
       workspace: true,
-      rules: 1,
+      rules: true,
     });
     expect(checklist.json).toEqual({ workspace: true, rules: true });
     expect((await call("GET", "/api/checklist")).json).toEqual(checklist.json);

@@ -1,0 +1,14 @@
+# Example Fharentic YAML test. Point it at a running app first:
+#   FHARENTIC_EXAMPLE_URL=http://127.0.0.1:5173 fharentic run example-home
+fileType: fharentic/test/v1
+id: example-home
+url: "{{ env.FHARENTIC_EXAMPLE_URL }}"
+description: Home page loads, shows content, no visual regression
+labels: [example, smoke]
+paths: ["apps/web/**"]
+steps:
+  - checkPageContains: ""
+  - assertVisually:
+      text: ""
+  - scroll: down
+  - screenshot: home

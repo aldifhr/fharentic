@@ -181,3 +181,139 @@ SQLite, lalu Vitest, Biome, Knip — semua digabung sebelum push sekali.
 - Batas: smoke memakai DB sementara (data Aldi tidak disentuh); CLI provider
   belum dieksekusi; working set di memori + persist transaksional per
   perubahan (single-user lokal).
+
+### Perbaikan audit sisi server (23 Dec 2026)
+
+Semua temuan server di `AUDIT-2026-12-23.md` diperbaiki (web/scripts/CI jalur
+terpisah): bind `127.0.0.1` eksplisit + guard CSRF/DNS-rebinding (mutasi wajib
+`content-type: application/json`, Origin/Host loopback) + guard SSRF provider
+kustom (hanya http/https publik; loopback/private/link-local/metadata dan
+hostname yang resolve ke sana ditolak saat simpan/test/plan, redirect manual
+divalidasi ulang, auth dilepas saat redirect lintas origin; provider lokal
+butuh opt-in `FHARENTIC_ALLOW_PRIVATE_PROVIDER_URLS=1`; error test/plan
+generik tanpa status internal). RunEngine: fiber dibersihkan di semua jalur
+keluar, tick gagal menandai session `failed`, follow-up sesudah tick terakhir
+dijalankan lagi. Store: `mutate` transaksional (clone → persist diff per
+entitas → swap hanya saat sukses, terserialisasi semaphore), UUID penuh,
+impor legacy divalidasi Schema penuh (rusak/duplikat → log berpath + seed,
+bukan crash; override `DATABASE_PATH` tidak mengimpor `db.json` root).
+serveStatic 404 untuk direktori/aset hilang, fallback SPA hanya path tanpa
+ekstensi, defect jadi 500 JSON. Batas body 1 MB (413), panjang string per
+field, checklist hanya 5 kunci boolean, enum Literals ketat, providerId tak
+dikenal 404, `commandExists` stat isFile+X_OK + `which --`. GET providers
+tidak memutasi, DELETE rule tak ada 404, log error generik tanpa parameter
+SQL, seed tanpa email pribadi, report.md di-escape, PORT divalidasi 1-65535,
+`schema_version` dibaca + framework migrasi (v2: `sessions.idx`), FK aktif,
+flag `initialized` mencegah seed ulang, dependensi server dipin exact.
+
+Bukti: tes server 46/46 (5 berkas, termasuk `audit.test.ts` dan
+`run-engine.test.ts` baru), `npm test` root 67/67 saat dijalankan, typecheck
+3 workspace lolos, Biome `apps/server packages` bersih, Knip bersih. Smoke
+server DB sementara: `ss` menunjukkan `LISTEN 127.0.0.1:18787`, CSRF
+text/plain 415, Origin/Host asing 403, provider SSRF 400, `/assets` dan aset
+hilang 404, rute SPA 200, `PORT=abc` gagal dengan pesan jelas. Batas yang
+diakui: cek DNS sebelum fetch menyisakan jendela TOCTOU rebinding sempit
+(fetch resolve ulang); range dokumentasi/benchmarking tidak diblokir karena
+resolver fake-IP memberi alamat 198.18/15 untuk hostname publik biasa.
+
+---
+
+## Update 23 Dec 2026 malam — run NYATA Playwright + Activity/Console/Network/video (server+shared)
+
+Arahan Aldi: "tambah juga ada Activity, Console, Network, terus ada hasil
+preview videonya juga steps problem" + "lengkap seperti momentic clone".
+Sisi server+shared dikerjakan di jalur ini; desain web (`apps/web`) jalur
+terpisah dan tidak diubah di sini. Kontrak data persis yang disepakati:
+`Session.targetUrl/runMode/video{url,durationSec}/consoleLogs/networkLogs`,
+`Step.offsetMs/problem`; Activity diturunkan UI dari
+steps+messages+console/network.
+
+### Yang dibangun
+
+- `playwright-core` 1.66.1 dipin exact di `apps/server`. Chromium ditemukan
+  via `CHROMIUM_PATH` → cache `~/.cache/ms-playwright/chromium*` (di VM ini
+  `chromium_headless_shell-1259`, terbukti `recordVideo` jalan di headless
+  shell — tidak perlu unduh Chromium penuh) → channel `chrome`. Tanpa
+  Chromium, run URL gagal jujur dengan error launch di summary.
+- Brief berisi URL http/https → run nyata (`runMode: "real"`,
+  `simulated: false`): Chromium 1280x720, `recordVideo` ke
+  `apps/server/data/videos/<sessionId>.webm` (gitignored, endpoint
+  `GET /api/sessions/:id/video` dengan guard Host/Origin yang sama +
+  Range/206/416 untuk seek, traversal ditolak), tangkap console
+  (termasuk pageerror) dan network method/url/status/durasi/offset
+  (maks 500 entri, URL dipotong + query sensitif disamarkan, tanpa
+  header/body/cookie), screenshot akhir ke `data/screenshots/`.
+- Eksplorasi terprogram jujur bila provider LLM tidak siap: Open `<host>`,
+  inventaris elemen interaktif, Type into field aman saja (email contoh
+  `qa@example.com`, search teks contoh; password hanya bila brief memberi
+  kredensial eksplisit dan selalu tersamar di log), Click tombol/link
+  aman non-destruktif same-origin (daftar blokir:
+  delete/pay/checkout/order/logout/submit/dll), Check that main content,
+  Check that no console/network errors, Scroll, Take a screenshot.
+  Maks ~12 langkah, timeout aksi 5 dtk, total run dibatasi 90 dtk.
+  Tiap langkah: status, `offsetMs`, result observasi nyata,
+  `problem=true` bila gagal atau ada bukti console error / network 4xx-5xx
+  di jendela langkah itu.
+- Provider custom siap (apiKey terisi): langkah rencana LLM dieksekusi
+  Playwright dengan pemetaan aksi aman; rencana yang memuat klik
+  destruktif, navigasi lintas origin, atau ketik password tanpa kredensial
+  eksplisit ditolak utuh dan fallback ke eksplorasi terprogram berlabel
+  di summary. CLI provider tetap deteksi saja (label jujur diperbarui).
+- Brief tanpa URL: tetap simulasi berlabel (`runMode: "simulated"`,
+  video null, console/network kosong) — tidak ada bukti karangan.
+- Findings hanya dari bukti nyata (console error, network 5xx/4xx penting,
+  halaman gagal load, check gagal); test cases pass/fail/blocked dari
+  hasil nyata + `linkedFindingIds`; summary menyebut mode + jumlah
+  langkah/console/network.
+- Keamanan: hanya URL dari brief; `file://`, kredensial di URL, dan
+  metadata (169.254.169.254, metadata.google.internal) ditolak 400;
+  localhost/private boleh hanya karena Aldi eksplisit memberi URL itu di
+  brief (dicatat di README); redirect/klik ke metadata/file diblokir
+  mid-run; tidak ada submit pembayaran/hapus; video/log lokal gitignored.
+- Store schema_version 4 (migrasi idempoten dari v3): kolom
+  `sessions.target_url/run_mode/video_path/video_duration`,
+  `steps.offset_ms/problem`, tabel `console_logs`/`network_logs`;
+  persist diff per entitas, legacy tetap jalan. Video di luar DB,
+  `videoPath` internal tidak pernah keluar API.
+- RunEngine: fiber cleanup/failed/race yang sudah ada dipertahankan;
+  run nyata async tidak memblokir request dan progresnya distream ke
+  session; follow-up message menjalankan run lagi — video baru menimpa
+  file yang sama dan steps/console/network diganti run terakhir
+  (messages/findings menyimpan riwayat, findings didedupe per judul).
+
+### Bukti smoke nyata (tes Vitest, fixture HTML lokal)
+
+Fixture `http://127.0.0.1:<port>/` (form login + `console.error` +
+`fetch /api/boom` → 500 + tombol Delete + link About), brief
+"Explore the login form at <url> and check for errors":
+
+- 8 langkah: `Open 127.0.0.1:<port>`, `Type into Email`, `Click Sign In`,
+  `Click About`, `Check that the main content is visible`,
+  `Check that no console or network errors occurred`,
+  `Scroll through the page`, `Take a screenshot` — tombol Delete tidak
+  diklik, password tidak diisi (tanpa kredensial di brief).
+- Console 3 entri (termasuk `fixture console error`), network 3 request
+  (termasuk `GET /api/boom` → 500), findings 2 dari bukti itu, langkah
+  problem tertandai, semua langkah punya `offsetMs` + result.
+- Video WebM terhasilkan dan terunduh dari endpoint (contoh run:
+  73.717 byte, durasi 6 dtk; ukuran bervariasi per run), Range
+  `bytes=0-99` → 206 + `content-range` benar, range di luar file → 416,
+  id traversal → 404. Follow-up "Run it again" menjalankan run nyata
+  kedua dan menimpa video; planned steps LLM aman terbukti dieksekusi
+  di browser nyata (tes terpisah). Bila Chromium absen (CI tanpa cache),
+  smoke di-skip dengan alasan eksplisit; di VM ini jalan.
+
+### Gerbang
+
+- Vitest server: 74/74 lolos (58 lama + 16 baru di
+  `apps/server/test/real-run.test.ts`: ekstraksi URL, perencanaan aksi
+  aman/blokir destruktif, penanda problem, migrasi v3→v4, endpoint video
+  range/traversal, smoke nyata + follow-up + planned steps + simulasi
+  tanpa URL).
+- Typecheck 3 workspace lolos. Biome `apps/server packages` (+ README/
+  BUILD-REPORT/package.json) bersih. Knip: tidak ada temuan server/shared;
+  tersisa 8 export + 3 tipe tak terpakai semuanya di `apps/web`
+  (jalur desain terpisah, dilaporkan apa adanya, tidak diubah di sini).
+- Batas jujur: durasi video = durasi run terukur; hanya run terakhir yang
+  disimpan per session; eksplorasi terprogram sengaja konservatif
+  (alur dalam butuh rencana LLM atau QA manual). Belum di-push.
