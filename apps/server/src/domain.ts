@@ -8,6 +8,7 @@ import type {
   Step,
   StepTool,
   TestCase,
+  TestCaseKind,
 } from "@fharentic/shared/types";
 import { classifyFinding } from "./analysis.js";
 
@@ -22,6 +23,8 @@ export type StoredDb = Omit<Db, "providers" | "sessions"> & {
 
 export const now = () => new Date().toISOString();
 export const id = () => randomUUID();
+/** Upper bound on steps a planner may return; the run executes at most this many. */
+export const MAX_PLANNED_STEPS = 10;
 
 /** Mask shown/stored instead of any sensitive typed value. Never store the real one. */
 export const MASKED_VALUE = "••••••••";
@@ -151,8 +154,9 @@ export function testCase(
   title: string,
   status: TestCase["status"] = "untested",
   linkedFindingIds: string[] = [],
+  kind: TestCaseKind = "generic",
 ): TestCase {
-  return { id: id(), title, status, note: "", linkedFindingIds };
+  return { id: id(), title, status, note: "", linkedFindingIds, kind };
 }
 
 /** Strip the API key before a provider record reaches the browser. */
@@ -196,15 +200,16 @@ function seedSession(
       result: s.result ?? simulatedStepResult(s),
     })),
     testCases: [
-      testCase("Main flow completes without error", "pass"),
+      testCase("Main flow completes without error", "pass", [], "main-flow"),
       // The failing case links to the seed finding that explains it.
       testCase(
         "Invalid input shows a clear message",
         findings.length ? "fail" : "pass",
         findings[0] ? [findings[0].id] : [],
+        "invalid-input",
       ),
-      testCase("Empty state offers a next action", "pass"),
-      testCase("Back navigation keeps entered data", "blocked"),
+      testCase("Empty state offers a next action", "pass", [], "empty-state"),
+      testCase("Back navigation keeps entered data", "blocked", [], "generic"),
     ],
     findings,
     messages: [

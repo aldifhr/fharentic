@@ -127,11 +127,21 @@ export interface Schedule {
   lastRunAt: string | null;
   nextRunAt: string | null;
 }
+export type TestCaseKind =
+  | "main-flow"
+  | "sign-in"
+  | "invalid-input"
+  | "empty-state"
+  | "double-submit"
+  | "console-network"
+  | "generic";
 export interface TestCase {
   id: string;
   title: string;
   status: "untested" | "pass" | "fail" | "blocked";
   note: string;
+  /** What the case exercises; status logic keys off this, never the title. */
+  kind?: TestCaseKind;
   /** Findings this test case is linked to (e.g. the bug that failed it). */
   linkedFindingIds?: string[];
 }

@@ -3,8 +3,15 @@ import { constants } from "node:fs";
 import { access, stat } from "node:fs/promises";
 import type { Step, StepTool } from "@fharentic/shared/types";
 import { Context, Effect, Layer } from "effect";
-import { maskedStepValue, type StoredProvider, step } from "./domain.js";
+import { maskedStepValue, MAX_PLANNED_STEPS, type StoredProvider, step } from "./domain.js";
 import { fetchProvider, ProviderUrlError, readTextCapped } from "./provider-url.js";
+
+/** Timeouts and caps for provider calls (ms / counts). */
+const CUSTOM_PLAN_TIMEOUT_MS = 25_000;
+const MODELS_TIMEOUT_MS = 8_000;
+const CLI_PLAN_TIMEOUT_MS = 60_000;
+const CLI_MODELS_TIMEOUT_MS = 10_000;
+const MAX_MODELS = 200;
 
 /**
  * LLM providers as Effect services, one layer per provider.
@@ -33,6 +40,8 @@ export interface LlmProvider {
   readonly test: (provider: StoredProvider) => Effect.Effect<TestResult>;
   /** Model ids this provider can run, for the composer's model list. */
   readonly listModels: (provider: StoredProvider) => Effect.Effect<string[]>;
+  /** Free-form question (AI assertions); fails when the provider cannot answer. */
+  readonly ask: (provider: StoredProvider, prompt: string) => Effect.Effect<string, Error>;
 }
 
 /**
@@ -139,7 +148,7 @@ const runCliCommand = (command: string, args: readonly string[], timeout: number
 };
 
 const PLAN_SYSTEM_PROMPT =
-  'You plan QA exploratory testing as explicit agent tooling steps. Reply ONLY with a JSON array of 6-10 objects {"label": string, "detail": string, "action": string, "tool": "navigate"|"type"|"click"|"assert"|"wait"|"scroll"|"screenshot"|"select"|"check", "target": string, "value": string}. Label steps like "Open example.com/login", "Type into Email", "Click Sign In", "Check that the dashboard is visible". Never put a real password in "value"; use "••••••••" for sensitive fields.';
+  'You plan QA exploratory testing as explicit agent tooling steps. Reply ONLY with a JSON array of 6-10 objects {"label": string, "detail": string, "action": string, "tool": "navigate"|"type"|"click"|"assert"|"wait"|"scroll"|"screenshot"|"select"|"check", "target": string, "value": string}. One action per step: never combine two actions in one step. Label steps like "Open example.com/login", "Type into Email", "Click Sign In", "Check that the dashboard is visible". Never put a real password in "value"; use "••••••••" for sensitive fields.';
 
 const planPrompt = (prompt: string) => `${PLAN_SYSTEM_PROMPT}\n\nCharter: ${prompt}`;
 
@@ -165,7 +174,7 @@ const parseToolingStepList = (text: string): Step[] => {
   const fieldText = (v: unknown, max: number) =>
     typeof v === "string" && v.trim() ? v.slice(0, max) : undefined;
   const steps = parsed
-    .slice(0, 10)
+    .slice(0, MAX_PLANNED_STEPS)
     .map((x) => {
       const action = fieldText(x.action, 200) ?? fieldText(x.label, 200) ?? "";
       const base = step(action, String(x.detail ?? "").slice(0, 1_000));
@@ -194,7 +203,7 @@ const parseModelIds = (text: string): string[] => {
         typeof m === "string" ? m : typeof (m as { id?: unknown })?.id === "string" ? (m as { id: string }).id : "",
       )
       .filter(Boolean);
-    return [...new Set(ids)].slice(0, 200);
+    return [...new Set(ids)].slice(0, MAX_MODELS);
   } catch {
     return [];
   }
@@ -207,7 +216,7 @@ const listCustomModels = (p: StoredProvider): Effect.Effect<string[]> =>
       const base = p.baseUrl.replace(/\/+$/, "");
       const res = await fetchProvider(`${base}/models`, {
         headers: p.apiKey ? { authorization: `Bearer ${p.apiKey}` } : {},
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(MODELS_TIMEOUT_MS),
       });
       if (!res.ok) {
         await res.body?.cancel().catch(() => undefined);
@@ -223,7 +232,7 @@ const listCliModels = (p: StoredProvider): Effect.Effect<string[]> => {
   // OpenCode has a `models` subcommand; Codex/Claude do not (free text then).
   if (p.id !== "opencode") return fallback;
   return Effect.tryPromise({
-    try: () => runCliCommand(p.command, ["models"], 10_000),
+    try: () => runCliCommand(p.command, ["models"], CLI_MODELS_TIMEOUT_MS),
     catch: (e) => (e instanceof Error ? e : new Error(String(e))),
   }).pipe(
     Effect.map((out) =>
@@ -231,16 +240,55 @@ const listCliModels = (p: StoredProvider): Effect.Effect<string[]> => {
         .split(/\r?\n/)
         .map((line) => line.trim())
         .filter(Boolean)
-        .slice(0, 200),
+        .slice(0, MAX_MODELS),
     ),
     Effect.catch(() => fallback),
   );
+};
+
+/** Free-form question to a custom OpenAI-compatible endpoint. */
+const askCustom = (p: StoredProvider, prompt: string): Effect.Effect<string, Error> =>
+  Effect.tryPromise({
+    try: async () => {
+      if (!p.apiKey) throw new Error("no API key");
+      const base = p.baseUrl.replace(/\/+$/, "");
+      const res = await fetchProvider(`${base}/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${p.apiKey}` },
+        body: JSON.stringify({
+          model: p.model,
+          messages: [{ role: "user", content: prompt }],
+          temperature: 0,
+        }),
+        signal: AbortSignal.timeout(CUSTOM_PLAN_TIMEOUT_MS),
+      });
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => undefined);
+        throw new Error("provider request failed");
+      }
+      const data = JSON.parse(await readTextCapped(res)) as {
+        choices?: { message?: { content?: string } }[];
+      };
+      return data.choices?.[0]?.message?.content ?? "";
+    },
+    catch: (e) => (e instanceof Error ? e : new Error("provider request failed")),
+  });
+
+/** Free-form question to a CLI provider (same non-interactive invocation). */
+const askCli = (p: StoredProvider, prompt: string): Effect.Effect<string, Error> => {
+  const args = cliArgs(p.id, prompt, p.model);
+  if (!args) return Effect.fail(new Error(`${p.name} CLI is not supported`));
+  return Effect.tryPromise({
+    try: () => runCliCommand(p.command, args, CLI_PLAN_TIMEOUT_MS),
+    catch: (e) => (e instanceof Error ? e : new Error(String(e))),
+  });
 };
 
 const simulated: LlmProvider = {
   plan: () => Effect.succeed({ steps: null, planNote: "" }),
   test: () => Effect.succeed({ ok: true, detail: "Built-in simulated provider is ready." }),
   listModels: (p) => Effect.succeed(p.model ? [p.model] : []),
+  ask: () => Effect.fail(new Error("the simulated provider cannot answer prompts")),
 };
 
 const planWithCustomProvider = (p: StoredProvider, prompt: string): Effect.Effect<Step[], Error> =>
@@ -264,7 +312,7 @@ const planWithCustomProvider = (p: StoredProvider, prompt: string): Effect.Effec
           ],
           temperature: 0.3,
         }),
-        signal: AbortSignal.timeout(25_000),
+        signal: AbortSignal.timeout(CUSTOM_PLAN_TIMEOUT_MS),
       });
       // Never surface the upstream status/body: it may describe an internal
       // service the URL was pointed at (H1).
@@ -305,7 +353,7 @@ const custom: LlmProvider = {
         const base = p.baseUrl.replace(/\/+$/, "");
         const r = await fetchProvider(`${base}/models`, {
           headers: p.apiKey ? { authorization: `Bearer ${p.apiKey}` } : {},
-          signal: AbortSignal.timeout(8000),
+          signal: AbortSignal.timeout(MODELS_TIMEOUT_MS),
         });
         const ok = r.ok;
         await r.body?.cancel().catch(() => undefined);
@@ -327,6 +375,7 @@ const custom: LlmProvider = {
       ),
     ),
   listModels: (p) => listCustomModels(p),
+  ask: askCustom,
 };
 
 /** Non-interactive invocation per built-in CLI provider. */
@@ -357,7 +406,7 @@ const cli = (): LlmProvider => ({
       });
     }
     return Effect.tryPromise({
-      try: () => runCliCommand(provider.command, args, 60_000).then(parseToolingStepList),
+      try: () => runCliCommand(provider.command, args, CLI_PLAN_TIMEOUT_MS).then(parseToolingStepList),
       catch: (e) => (e instanceof Error ? e : new Error(String(e))),
     }).pipe(
       Effect.map((steps) => ({
@@ -383,6 +432,7 @@ const cli = (): LlmProvider => ({
       })),
     ),
   listModels: (p) => listCliModels(p),
+  ask: askCli,
 });
 
 export class SimulatedProvider extends Context.Service<SimulatedProvider, LlmProvider>()(

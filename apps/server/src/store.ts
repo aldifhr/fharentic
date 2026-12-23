@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Session, StepTool } from "@fharentic/shared/types";
+import type { Session, StepTool, TestCaseKind } from "@fharentic/shared/types";
 import { Context, Effect, Layer, Ref, Schema, Semaphore } from "effect";
 import { SqlClient } from "effect/sql";
 import {
@@ -57,7 +57,7 @@ export const legacyCandidates = (dbFile: string): string[] => [
     : []),
 ];
 
-const SCHEMA_VERSION = 6;
+const SCHEMA_VERSION = 7;
 
 const DDL = [
   `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
@@ -84,7 +84,7 @@ const DDL = [
   `CREATE TABLE IF NOT EXISTS test_cases (
      id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id),
      idx INTEGER NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL,
-     note TEXT NOT NULL, linked_finding_ids TEXT)`,
+     note TEXT NOT NULL, linked_finding_ids TEXT, kind TEXT)`,
   `CREATE TABLE IF NOT EXISTS findings (
      id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id),
      idx INTEGER NOT NULL, title TEXT NOT NULL, severity TEXT NOT NULL,
@@ -236,6 +236,7 @@ interface TestCaseRow {
   status: string;
   note: string;
   linkedFindingIds: string | null;
+  kind: string | null;
 }
 interface FindingRow {
   id: string;
@@ -377,6 +378,7 @@ const testCaseRows = (db: StoredDb): TestCaseRow[] =>
       status: tc.status,
       note: tc.note,
       linkedFindingIds: tc.linkedFindingIds ? JSON.stringify(tc.linkedFindingIds) : null,
+      kind: tc.kind ?? null,
     }),
   );
 const findingRows = (db: StoredDb): FindingRow[] =>
@@ -640,12 +642,12 @@ const persistDiff = (sql: SqlClient.SqlClient, prev: StoredDb | null, next: Stor
       }
       for (const tc of diff.testCases.upsert) {
         yield* sql`INSERT INTO test_cases
-          (id, session_id, idx, title, status, note, linked_finding_ids)
+          (id, session_id, idx, title, status, note, linked_finding_ids, kind)
           VALUES (${tc.id}, ${tc.sessionId}, ${tc.idx}, ${tc.title}, ${tc.status}, ${tc.note},
-                  ${tc.linkedFindingIds})
+                  ${tc.linkedFindingIds}, ${tc.kind})
           ON CONFLICT(id) DO UPDATE SET session_id = excluded.session_id, idx = excluded.idx,
             title = excluded.title, status = excluded.status, note = excluded.note,
-            linked_finding_ids = excluded.linked_finding_ids`;
+            linked_finding_ids = excluded.linked_finding_ids, kind = excluded.kind`;
       }
       for (const f of diff.findings.upsert) {
         yield* sql`INSERT INTO findings
@@ -829,6 +831,7 @@ const loadFromSql = (sql: SqlClient.SqlClient) =>
         title: str(r.title),
         status: str(r.status) as Session["testCases"][number]["status"],
         note: str(r.note),
+        ...(r.kind ? { kind: str(r.kind) as TestCaseKind } : {}),
         ...(linkedFindingIds ? { linkedFindingIds } : {}),
       };
     });
@@ -1124,6 +1127,14 @@ const migrate = (sql: SqlClient.SqlClient) =>
                    WHERE id = 1`;
       }
     });
+    // v7: explicit test-case kind, so status logic never depends on the title.
+    const addTestCaseKind = Effect.gen(function* () {
+      yield* addWorkspaceColumns;
+      const testCaseColumns = yield* sql<Row>`PRAGMA table_info(test_cases)`;
+      if (!testCaseColumns.some((c) => str(c.name) === "kind")) {
+        yield* sql.unsafe(`ALTER TABLE test_cases ADD COLUMN kind TEXT`);
+      }
+    });
     const migrations: { version: number; apply: Effect.Effect<void, unknown> }[] = [
       { version: 1, apply: ensureTablesAndSessionIdx },
       // v1 databases predate sessions.idx and the initialized flag; the
@@ -1133,12 +1144,13 @@ const migrate = (sql: SqlClient.SqlClient) =>
       { version: 4, apply: addRealRunColumns },
       { version: 5, apply: addCloneColumns },
       { version: 6, apply: addWorkspaceColumns },
+      { version: 7, apply: addTestCaseKind },
     ];
     for (const migration of migrations) {
       if (migration.version > version) yield* migration.apply;
     }
     // Already-current databases: the column ensure is idempotent and cheap.
-    if (version === SCHEMA_VERSION) yield* addWorkspaceColumns;
+    if (version === SCHEMA_VERSION) yield* addTestCaseKind;
     yield* sql`INSERT INTO meta (key, value) VALUES ('schema_version', ${String(SCHEMA_VERSION)})
                ON CONFLICT(key) DO UPDATE SET value = excluded.value`;
     const initialized = meta.some((m) => m.key === "initialized" && m.value === "1");

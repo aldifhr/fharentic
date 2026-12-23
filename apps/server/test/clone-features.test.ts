@@ -247,7 +247,7 @@ describe("analysis helpers", () => {
     expect(
       planPrCases(["apps/web/App.tsx"], "https://preview.example.com").map((c) => c.kind),
     ).toEqual(["happy", "error", "edge", "adjacent", "visual", "performance"]);
-    expect(briefTestCases("test login and checkout with accessibility")).toContain(
+    expect(briefTestCases("test login and checkout with accessibility").map((c) => c.title)).toContain(
       "Accessibility: keyboard walk, names, axe WCAG 2.2 AA",
     );
   });

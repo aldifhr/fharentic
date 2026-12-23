@@ -12,7 +12,7 @@ describe("api client", () => {
         calls.push({ url, init });
         return {
           ok: true,
-          json: async () => ({}),
+          json: async () => (url.includes("/models") ? { models: [] } : {}),
           text: async () => "{}",
         } as Response;
       }),

@@ -33,6 +33,10 @@ export const CreateSessionBody = Schema.Struct({
   script: optStr(100_000),
 });
 export const MessageBody = Schema.Struct({ text: optStr(10_000) });
+export const CredentialsBody = Schema.Struct({
+  username: optStr(200),
+  password: optStr(10_000),
+});
 export const TestCaseBody = Schema.Struct({
   status: Schema.optional(TestCaseStatusSchema),
   note: optStr(2_000),
@@ -180,6 +184,18 @@ const TestCaseSchema = Schema.Struct({
   title: Schema.String,
   status: TestCaseStatusSchema,
   note: Schema.String,
+  // Optional so legacy test cases without a kind still decode.
+  kind: Schema.optional(
+    Schema.Literals([
+      "main-flow",
+      "sign-in",
+      "invalid-input",
+      "empty-state",
+      "double-submit",
+      "console-network",
+      "generic",
+    ]),
+  ),
   // Optional so legacy test cases without finding links still decode.
   linkedFindingIds: Schema.optional(
     Schema.Array(bounded(200)).pipe(Schema.check(Schema.isMaxLength(1_000))),

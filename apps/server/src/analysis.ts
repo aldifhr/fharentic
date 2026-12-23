@@ -3,6 +3,7 @@ import type {
   FeatureStatus,
   Finding,
   FindingClassification,
+  TestCaseKind,
   TestRunRecord,
 } from "@fharentic/shared/types";
 import { globMatch, type YamlTestFile } from "./yaml-test.js";
@@ -142,37 +143,69 @@ export function classifyFinding(
 
 // --- Brief -> test cases ------------------------------------------------------------
 
-const BRIEF_AREAS: { pattern: RegExp; title: string }[] = [
+const BRIEF_AREAS: { pattern: RegExp; title: string; kind: TestCaseKind }[] = [
   {
     pattern: /login|sign[ -]?in|auth|password/i,
     title: "Sign-in with valid and invalid credentials",
+    kind: "sign-in",
   },
   {
     pattern: /checkout|cart|pay|order|voucher|discount/i,
     title: "Cart, discount and checkout totals",
+    kind: "generic",
   },
-  { pattern: /search|filter/i, title: "Search/filter returns matching results and an empty state" },
+  {
+    pattern: /search|filter/i,
+    title: "Search/filter returns matching results and an empty state",
+    kind: "generic",
+  },
   {
     pattern: /form|register|sign[ -]?up|input/i,
     title: "Form validation: empty, invalid and valid input",
+    kind: "invalid-input",
   },
   {
     pattern: /accessib|a11y|wcag|keyboard|screen reader/i,
     title: "Accessibility: keyboard walk, names, axe WCAG 2.2 AA",
+    kind: "generic",
   },
-  { pattern: /upload|file/i, title: "File upload: valid file, wrong type, oversized file" },
-  { pattern: /profile|settings|account/i, title: "Account/settings changes persist after reload" },
+  {
+    pattern: /upload|file/i,
+    title: "File upload: valid file, wrong type, oversized file",
+    kind: "generic",
+  },
+  {
+    pattern: /profile|settings|account/i,
+    title: "Account/settings changes persist after reload",
+    kind: "generic",
+  },
 ];
 
+/** Legacy rows (or external data) may lack a kind: infer it from the title. */
+export function inferTestCaseKind(title: string): TestCaseKind {
+  const t = title.toLowerCase();
+  if (/console.*network|network.*console/.test(t)) return "console-network";
+  if (/main flow/.test(t)) return "main-flow";
+  if (/sign-in|sign in|login/.test(t)) return "sign-in";
+  if (/invalid input/.test(t)) return "invalid-input";
+  if (/empty state/.test(t)) return "empty-state";
+  if (/double submit/.test(t)) return "double-submit";
+  return "generic";
+}
+
 /** Split a brief into test cases: main flow + one per named area + guards. */
-export function briefTestCases(brief: string): string[] {
-  const cases = ["Main flow from the brief completes without error"];
+export function briefTestCases(brief: string): { title: string; kind: TestCaseKind }[] {
+  const cases: { title: string; kind: TestCaseKind }[] = [
+    { title: "Main flow from the brief completes without error", kind: "main-flow" },
+  ];
   for (const area of BRIEF_AREAS) {
-    if (area.pattern.test(brief) && !cases.includes(area.title)) cases.push(area.title);
+    if (area.pattern.test(brief) && !cases.some((c) => c.title === area.title)) {
+      cases.push({ title: area.title, kind: area.kind });
+    }
   }
-  cases.push("Invalid input shows a clear message");
-  cases.push("Empty state offers a next action");
-  cases.push("Console and network stay clean during the main flow");
+  cases.push({ title: "Invalid input shows a clear message", kind: "invalid-input" });
+  cases.push({ title: "Empty state offers a next action", kind: "empty-state" });
+  cases.push({ title: "Console and network stay clean during the main flow", kind: "console-network" });
   return cases.slice(0, 8);
 }
 

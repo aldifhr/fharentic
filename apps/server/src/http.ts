@@ -52,6 +52,7 @@ import {
   CreateRuleBody,
   CreateSessionBody,
   checked,
+  CredentialsBody,
   decodeBody,
   FindingBody,
   FindingStatusBody,
@@ -428,6 +429,18 @@ export const makeRoutesLive = (projectDir: string = defaultProjectDir()) =>
         workspaces: workspaceNames(settings),
         current: settings.workspace,
       });
+      /** Planner/AI-check callbacks for one run, bound to a provider. */
+      const runOptionsFor = (provider: StoredProvider | undefined) =>
+        provider
+          ? {
+              planner: (p: string) =>
+                registry
+                  .forProvider(provider)
+                  .plan(provider, p)
+                  .pipe(Effect.map((r) => r.steps)),
+              ask: (p: string) => registry.forProvider(provider).ask(provider, p),
+            }
+          : {};
 
       yield* add("GET", "/api/workspaces", () =>
         Effect.gen(function* () {
@@ -548,12 +561,12 @@ export const makeRoutesLive = (projectDir: string = defaultProjectDir()) =>
             script: body.script ?? "",
             steps,
             testCases: real
-              ? briefTestCases(prompt).map((title) => testCase(title))
+              ? briefTestCases(prompt).map((c) => testCase(c.title, "untested", [], c.kind))
               : [
-                  testCase("Main flow completes without error"),
-                  testCase("Invalid input shows a clear message"),
-                  testCase("Empty state offers a next action"),
-                  testCase("Double submit is prevented"),
+                  testCase("Main flow completes without error", "untested", [], "main-flow"),
+                  testCase("Invalid input shows a clear message", "untested", [], "invalid-input"),
+                  testCase("Empty state offers a next action", "untested", [], "empty-state"),
+                  testCase("Double submit is prevented", "untested", [], "double-submit"),
                 ],
             findings: [],
             messages: [{ id: id(), role: "user", text: prompt, at: now() }],
@@ -591,7 +604,7 @@ export const makeRoutesLive = (projectDir: string = defaultProjectDir()) =>
                 }
                 current.updatedAt = now();
               });
-              yield* engine.start(created.id);
+              yield* engine.start(created.id, runOptionsFor(provider));
             }).pipe(Effect.catchCause(() => Effect.logError("session planning failed"))),
           );
           return yield* json(yield* checked(SessionSchema, publicSession(created)), 201);
@@ -720,8 +733,41 @@ export const makeRoutesLive = (projectDir: string = defaultProjectDir()) =>
             found.updatedAt = now();
             return found;
           });
-          yield* engine.start(session.id);
+          const db = yield* store.db;
+          const provider = db.providers.find((p) => p.id === db.activeProviderId) ?? db.providers[0];
+          yield* engine.start(session.id, runOptionsFor(provider));
           return yield* json(yield* checked(SessionSchema, publicSession(session)));
+        }),
+      );
+
+      // Re-run a real session with credentials supplied from the UI. The
+      // values live only in memory for this run: no message, note or row in
+      // the database ever contains the password.
+      yield* add("POST", "/api/sessions/:id/credentials", (req) =>
+        Effect.gen(function* () {
+          const sessionId = yield* param("id");
+          const body = yield* decodeBody(
+            CredentialsBody,
+            yield* readBody(req),
+            "password is required",
+          );
+          const username = (body.username ?? "").trim();
+          const password = body.password ?? "";
+          if (!password) return yield* Effect.fail(badRequest("password is required"));
+          const db = yield* store.db;
+          const session = db.sessions.find(
+            (s) => s.id === sessionId && inWorkspace(s, db.settings),
+          );
+          if (!session) return yield* Effect.fail(notFound("session not found"));
+          if (!session.targetUrl)
+            return yield* Effect.fail(badRequest("this session has no target URL"));
+          const provider =
+            db.providers.find((p) => p.id === db.activeProviderId) ?? db.providers[0];
+          yield* engine.start(sessionId, {
+            ...runOptionsFor(provider),
+            credentials: { ...(username ? { username } : {}), password },
+          });
+          return yield* json({ ok: true });
         }),
       );
 

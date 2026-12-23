@@ -1,7 +1,8 @@
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
+import type { Step } from "@fharentic/shared/types";
 import { Cause, Context, Effect, Exit, type Fiber, Layer } from "effect";
 import { auditAccessibilityUrl } from "./accessibility.js";
-import { classifyFinding } from "./analysis.js";
+import { classifyFinding, inferTestCaseKind } from "./analysis.js";
 import { id, now, type StoredSession, simulatedFindings, simulatedStepResult } from "./domain.js";
 import type { ApiError } from "./errors.js";
 import {
@@ -28,9 +29,19 @@ import { Store, type StoreShape } from "./store.js";
  * forever, and a follow-up that lands during or just after a run is
  * picked up again (rerun flag + pending-work re-check).
  */
+/** Extra context for one run, passed in memory (never persisted). */
+export interface RunStartOptions {
+  /** Ask the provider for a fresh plan when the session has no pending steps. */
+  planner?: (prompt: string) => Effect.Effect<Step[] | null>;
+  /** Ask the provider a free-form question (AI assertions); answer is raw text. */
+  ask?: (prompt: string) => Effect.Effect<string, Error>;
+  /** Test credentials for this run only; never written to the store. */
+  credentials?: { username?: string; password?: string };
+}
+
 export class RunEngine extends Context.Service<
   RunEngine,
-  { readonly start: (sessionId: string) => Effect.Effect<void> }
+  { readonly start: (sessionId: string, options?: RunStartOptions) => Effect.Effect<void> }
 >()("fharentic/RunEngine") {}
 
 type Tick = (
@@ -130,6 +141,7 @@ export const makeRunEngineLive = (options: RunEngineOptions = {}) =>
       interface Entry {
         fiber?: Fiber.Fiber<void>;
         rerun?: boolean;
+        options?: RunStartOptions;
       }
       const fibers = new Map<string, Entry>();
 
@@ -180,14 +192,58 @@ export const makeRunEngineLive = (options: RunEngineOptions = {}) =>
           );
 
       /** Execute one real Playwright run and persist progress + result. */
-      const executeReal = (session: StoredSession) =>
+      const executeReal = (session: StoredSession, startOptions: RunStartOptions = {}) =>
         Effect.gen(function* () {
           const targetUrl = session.targetUrl as string;
-          const brief = session.messages
+          const storedBrief = session.messages
             .filter((m) => m.role === "user")
             .map((m) => m.text)
             .join("\n");
-          const plannedSteps = session.steps.filter((s) => s.status === "pending");
+          // Credentials are appended to the brief in memory only: they must
+          // never reach the store, the messages or the logs.
+          const credentialBrief = [
+            startOptions.credentials?.username
+              ? `username: ${startOptions.credentials.username}`
+              : "",
+            startOptions.credentials?.password
+              ? `password: ${startOptions.credentials.password}`
+              : "",
+          ]
+            .filter(Boolean)
+            .join("\n");
+          const brief = [storedBrief, credentialBrief].filter(Boolean).join("\n");
+          // With no password in the brief, reuse the workspace's saved auth
+          // state (if any) so signed-in areas still work.
+          const hasPassword = Boolean(extractCredentials(brief || session.prompt).password);
+          const wantsSignIn = /\b(login|log in|sign[ -]?in|password|credentials?)\b/i.test(
+            brief || session.prompt,
+          );
+          const authStatePath =
+            wantsSignIn && !hasPassword
+              ? join(
+                  options.dataDir ?? dirname(store.dbFile),
+                  "auth",
+                  `${(session.workspace || "default").replace(/[^a-zA-Z0-9._-]/g, "_")}.json`,
+                )
+              : null;
+          let plannedSteps = session.steps.filter((s) => s.status === "pending");
+          // A follow-up or a credential re-run has no pending steps left:
+          // plan again with the new context instead of only re-exploring.
+          if (!plannedSteps.length && startOptions.planner) {
+            const fresh = yield* startOptions.planner(brief || session.prompt).pipe(
+              Effect.catch(() => Effect.succeed(null)),
+            );
+            if (fresh?.length) {
+              plannedSteps = fresh;
+              yield* store.mutate((draft) => {
+                const current = draft.sessions.find((s) => s.id === session.id);
+                if (!current) return;
+                current.steps = fresh;
+                current.status = "running";
+                current.updatedAt = now();
+              });
+            }
+          }
           const userMessagesAtStart = session.messages.filter((m) => m.role === "user").length;
           const runOnce = (planned: readonly import("@fharentic/shared/types").Step[] | null) =>
             realRunner({
@@ -196,7 +252,10 @@ export const makeRunEngineLive = (options: RunEngineOptions = {}) =>
               targetUrl,
               dataDir: options.dataDir ?? dirname(store.dbFile),
               plannedSteps: planned,
+              authStatePath,
             });
+          const planner = startOptions.planner;
+          const asker = startOptions.ask;
           const result = yield* Effect.tryPromise({
             try: () =>
               realRunner({
@@ -205,6 +264,17 @@ export const makeRunEngineLive = (options: RunEngineOptions = {}) =>
                 targetUrl,
                 dataDir: options.dataDir ?? dirname(store.dbFile),
                 plannedSteps: plannedSteps.length ? plannedSteps : null,
+                ...(planner
+                  ? {
+                      planner: (p: string) => Effect.runPromise(planner(p)),
+                    }
+                  : {}),
+                ...(asker
+                  ? {
+                      ask: (p: string) => Effect.runPromise(asker(p)),
+                    }
+                  : {}),
+                authStatePath,
                 onProgress: async (snapshot) => {
                   await Effect.runPromise(
                     store.mutate((draft) => {
@@ -307,12 +377,15 @@ export const makeRunEngineLive = (options: RunEngineOptions = {}) =>
             for (const finding of result.findings) {
               if (!knownTitles.has(finding.title)) current.findings.push(finding);
             }
-            const firstFinding = result.findings[0];
+            const firstFinding =
+              result.findings.find(
+                (f) => (f.classification ?? classifyFinding(f)) === "application",
+              ) ?? result.findings[0];
             current.testCases = current.testCases.map((tc) => {
-              const title = tc.title.toLowerCase();
+              const kind = tc.kind ?? inferTestCaseKind(tc.title);
               let status: typeof tc.status = tc.status;
               let note = tc.note;
-              if (/console.*network|network.*console/.test(title)) {
+              if (kind === "console-network") {
                 const origin = (() => {
                   try {
                     return new URL(session.targetUrl ?? "").origin;
@@ -338,15 +411,17 @@ export const makeRunEngineLive = (options: RunEngineOptions = {}) =>
                   errors || failed
                     ? `${errors} console error(s), ${failed} first-party failed request(s).`
                     : "No first-party console or network errors.";
-              } else if (/main flow/.test(title)) {
+              } else if (kind === "main-flow") {
                 status =
                   result.loadOk && !result.steps.some((s) => s.status === "failed")
                     ? "pass"
                     : "fail";
-                note = result.loadOk
-                  ? "Real run loaded the target and executed the main flow."
-                  : "Real run could not load the target page.";
-              } else if (/invalid input/.test(title)) {
+                note = !result.loadOk
+                  ? "Real run could not load the target page."
+                  : status === "pass"
+                    ? "Real run loaded the target and executed the main flow."
+                    : "The main flow had failed steps; see the run steps.";
+              } else if (kind === "invalid-input") {
                 if (!result.formSeen) {
                   status = "blocked";
                   note = "Not exercised: the run did not fill or submit a form.";
@@ -357,21 +432,25 @@ export const makeRunEngineLive = (options: RunEngineOptions = {}) =>
                     ? "Submitting the form produced console/network error evidence."
                     : "Form filled with safe example values without error evidence.";
                 }
-              } else if (/sign-in/.test(title)) {
+              } else if (kind === "sign-in") {
                 const creds = extractCredentials(brief || session.prompt);
+                const signInStep = result.steps.find(
+                  (s) => s.tool === "click" && /sign ?in|log ?in|login/i.test(s.label),
+                );
                 if (!creds.password) {
                   status = "blocked";
                   note = "Blocked: the brief names sign-in but gives no password.";
+                } else if (!signInStep) {
+                  status = "untested";
+                  note = "Not exercised: no sign-in step ran.";
+                } else if (signInStep.status === "failed") {
+                  status = "fail";
+                  note = "Sign-in submission failed; see the run steps.";
                 } else {
-                  const credentialStepFailed = result.steps.some(
-                    (s) => s.status === "failed" && (s.tool === "type" || s.tool === "click"),
-                  );
-                  status = credentialStepFailed ? "fail" : "pass";
-                  note = credentialStepFailed
-                    ? "Credential entry or submission failed; see the run steps."
-                    : "Credentials were entered and the sign-in flow ran.";
+                  status = "pass";
+                  note = "Sign-in was submitted successfully.";
                 }
-              } else if (/empty state/.test(title)) {
+              } else if (kind === "empty-state") {
                 if (!result.mainContentOk) {
                   status = "blocked";
                   note = "Blocked: main content did not render readable text.";
@@ -379,7 +458,7 @@ export const makeRunEngineLive = (options: RunEngineOptions = {}) =>
                   status = "untested";
                   note = "Not exercised: no empty-state step ran.";
                 }
-              } else if (/double submit/.test(title)) {
+              } else if (kind === "double-submit") {
                 status = "blocked";
                 note =
                   "Not exercised: exploration never submits orders/payments or double-submits.";
@@ -407,22 +486,23 @@ export const makeRunEngineLive = (options: RunEngineOptions = {}) =>
           });
         });
 
-      const start = (sessionId: string): Effect.Effect<void> =>
+      const start = (sessionId: string, options: RunStartOptions = {}): Effect.Effect<void> =>
         Effect.gen(function* () {
           const existing = fibers.get(sessionId);
           if (existing) {
             // A follow-up landed mid-run: re-run once this run exits.
             existing.rerun = true;
+            existing.options = options;
             return;
           }
-          const entry: Entry = {};
+          const entry: Entry = { options };
           fibers.set(sessionId, entry);
           const loop = Effect.gen(function* () {
             const db = yield* store.db;
             const session = db.sessions.find((s) => s.id === sessionId);
             if (!session) return;
             if (session.runMode === "real" && session.targetUrl) {
-              yield* executeReal(session);
+              yield* executeReal(session, entry.options);
               return;
             }
             const started = Date.now();
@@ -453,7 +533,7 @@ export const makeRunEngineLive = (options: RunEngineOptions = {}) =>
                   (entry.rerun || (yield* hasPendingWork(sessionId))) &&
                   (yield* hasPendingWork(sessionId))
                 ) {
-                  yield* start(sessionId);
+                  yield* start(sessionId, entry.options);
                 }
               }),
             ),

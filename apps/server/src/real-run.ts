@@ -1,9 +1,9 @@
 import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import type { ConsoleLog, Finding, NetworkLog, Step } from "@fharentic/shared/types";
 import { type Browser, chromium, type Locator, type Page } from "playwright-core";
-import { evidenceFinding, id, MASKED_VALUE, now, toolStep } from "./domain.js";
+import { evidenceFinding, id, MASKED_VALUE, MAX_PLANNED_STEPS, now, toolStep } from "./domain.js";
 
 /**
  * Real Playwright run: Chromium against the http(s) URL named in the brief,
@@ -23,6 +23,10 @@ const MAX_LOG_ENTRIES = 500;
 const ACTION_TIMEOUT_MS = 5_000;
 const NAV_TIMEOUT_MS = 15_000;
 const DEFAULT_TOTAL_TIMEOUT_MS = 90_000;
+/** Cap on evidence findings per run so a noisy page cannot flood the report. */
+const MAX_EVIDENCE_FINDINGS = 8;
+/** Continuation rounds of observe → plan → execute after the first batch. */
+const AGENT_ROUNDS = 3;
 
 // --- Brief URL extraction / validation ---------------------------------------
 
@@ -250,6 +254,36 @@ export function hasProblemEvidence(
 }
 
 /**
+ * Why one planned step is unsafe to execute, or null when it may run.
+ * Exported so a run can skip only the unsafe steps instead of the whole plan.
+ */
+export function plannedStepProblem(s: Step, targetUrl: string, brief: string): string | null {
+  const origin = new URL(targetUrl).origin;
+  const label = s.action ?? s.label;
+  if (s.tool === "click" && isDestructiveLabel(label.replace(/^click\s+/i, ""))) {
+    return `planned step "${label}" is destructive`;
+  }
+  if (s.tool === "navigate" && s.target) {
+    const candidate = s.target.startsWith("http") ? s.target : `https://${s.target}`;
+    try {
+      if (new URL(candidate).origin !== origin) {
+        return `planned navigate leaves the target origin: ${s.target}`;
+      }
+    } catch {
+      // Relative/path targets are fine.
+    }
+  }
+  if (
+    s.tool === "type" &&
+    /password/i.test(`${label} ${s.target ?? ""}`) &&
+    !extractCredentials(brief).password
+  ) {
+    return "planned password typing has no explicit credentials in the brief";
+  }
+  return null;
+}
+
+/**
  * Pre-validate an LLM-planned step list for real execution. Any unsafe step
  * (destructive click, cross-origin navigate, password without explicit
  * credentials) rejects the whole plan so the caller falls back to honest
@@ -260,32 +294,9 @@ export function validatePlannedSteps(
   targetUrl: string,
   brief: string,
 ): { ok: true } | { ok: false; reason: string } {
-  const origin = new URL(targetUrl).origin;
   for (const s of steps) {
-    const label = s.action ?? s.label;
-    if (s.tool === "click" && isDestructiveLabel(label.replace(/^click\s+/i, ""))) {
-      return { ok: false, reason: `planned step "${label}" is destructive` };
-    }
-    if (s.tool === "navigate" && s.target) {
-      const candidate = s.target.startsWith("http") ? s.target : `https://${s.target}`;
-      try {
-        if (new URL(candidate).origin !== origin) {
-          return { ok: false, reason: `planned navigate leaves the target origin: ${s.target}` };
-        }
-      } catch {
-        // Relative/path targets are fine.
-      }
-    }
-    if (
-      s.tool === "type" &&
-      /password/i.test(`${label} ${s.target ?? ""}`) &&
-      !extractCredentials(brief).password
-    ) {
-      return {
-        ok: false,
-        reason: "planned password typing has no explicit credentials in the brief",
-      };
-    }
+    const problem = plannedStepProblem(s, targetUrl, brief);
+    if (problem) return { ok: false, reason: problem };
   }
   return { ok: true };
 }
@@ -365,12 +376,37 @@ export interface RealRunOptions {
   /** Data dir; video lands in <dataDir>/videos/<sessionId>.webm (overwritten per run). */
   dataDir: string;
   plannedSteps?: readonly Step[] | null;
+  /**
+   * Agent loop: after a planned batch, observe the live page and ask for the
+   * next batch. Async because it is called from the browser-driving loop.
+   */
+  planner?: (prompt: string) => Promise<Step[] | null>;
+  /** Free-form question to the LLM provider, used by AI assertions. */
+  ask?: (prompt: string) => Promise<string>;
+  /** Load/save the workspace's saved browser auth state at this path. */
+  authStatePath?: string | null;
   onProgress?: (snapshot: RealRunSnapshot) => Promise<void>;
   totalTimeoutMs?: number;
 }
 
 const truncate = (text: string, max: number): string =>
   text.length > max ? `${text.slice(0, max)}…` : text;
+
+/** A planned target that is safe to hand to page.locator() as CSS, or null. */
+const selectorForTarget = (target?: string): string | null => {
+  if (!target || target.includes("://") || /\s/.test(target)) return null;
+  if (/^[#.[]/.test(target)) return target;
+  if (/^[a-z][\w-]*(?:\[|#|\.|:)/i.test(target)) return target;
+  return null;
+};
+
+/** Stable identity of a planned action, for de-duplicating agent rounds. */
+const stepSignature = (s: Step): string =>
+  `${s.tool ?? "?"}|${(s.action ?? s.label).toLowerCase()}|${(s.target ?? "").toLowerCase()}`;
+
+/** Keep a prose target as display text only; never feed it to a selector. */
+const sanitizeTarget = (s: Step): Step =>
+  s.target && selectorForTarget(s.target) === null ? { ...s, target: undefined } : s;
 
 const scrubUrl = (raw: string): string => {
   try {
@@ -411,13 +447,20 @@ export async function runRealExploration(options: RealRunOptions): Promise<RealR
   let mainContentOk = false;
   let videoError: string | null = null;
 
-  const planVerdict = options.plannedSteps?.length
-    ? validatePlannedSteps(options.plannedSteps, targetUrl, brief)
-    : null;
-  const execution: RealRunResult["execution"] = planVerdict?.ok ? "planned" : "programmed";
-  const fallbackNote =
-    planVerdict && !planVerdict.ok
-      ? `Planned steps were not executed (${planVerdict.reason}); programmed exploration ran instead.`
+  const plannedCheck = options.plannedSteps?.length
+    ? options.plannedSteps.map((s) => ({ step: s, problem: plannedStepProblem(s, targetUrl, brief) }))
+    : [];
+  const safePlanned = plannedCheck.filter((x) => !x.problem).map((x) => x.step);
+  const skippedPlanned = plannedCheck.filter(
+    (x): x is { step: Step; problem: string } => Boolean(x.problem),
+  );
+  const execution: RealRunResult["execution"] = safePlanned.length ? "planned" : "programmed";
+  const fallbackNote = !plannedCheck.length
+    ? null
+    : skippedPlanned.length
+      ? `Skipped ${skippedPlanned.length} unsafe planned step(s): ${skippedPlanned
+          .map((x) => x.problem)
+          .join("; ")}.`
       : null;
 
   let lastFlush = 0;
@@ -578,9 +621,16 @@ export async function runRealExploration(options: RealRunOptions): Promise<RealR
   }
 
   try {
+    // Reuse the workspace's saved browser session when the brief wants a
+    // signed-in area but gives no password to log in with.
+    const savedAuth =
+      options.authStatePath && existsSync(options.authStatePath)
+        ? options.authStatePath
+        : undefined;
     const context = await browser.newContext({
       viewport: { width: 1280, height: 720 },
       recordVideo: { dir: recordDir, size: { width: 1280, height: 720 } },
+      ...(savedAuth ? { storageState: savedAuth } : {}),
     });
     const page = await context.newPage();
     page.setDefaultTimeout(ACTION_TIMEOUT_MS);
@@ -700,6 +750,74 @@ export async function runRealExploration(options: RealRunOptions): Promise<RealR
       await page.waitForTimeout(400);
     };
 
+    /** Compact live-page summary fed back to the planner between rounds. */
+    const observePage = async (): Promise<string> => {
+      const url = page.url();
+      const title = await page.title().catch(() => "");
+      const text = await page
+        .evaluate(() => (document.body?.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 1_200))
+        .catch(() => "");
+      const elements = await page
+        .evaluate(() => {
+          const out: string[] = [];
+          const seen = new Set<string>();
+          for (const el of Array.from(
+            document.querySelectorAll("button, a, input, select, textarea, [role=button]"),
+          )) {
+            const e = el as HTMLElement;
+            const input = e as HTMLInputElement;
+            const label = (
+              e.getAttribute("aria-label") ||
+              input.placeholder ||
+              e.textContent ||
+              e.getAttribute("name") ||
+              ""
+            )
+              .trim()
+              .replace(/\s+/g, " ")
+              .slice(0, 60);
+            if (!label || seen.has(label)) continue;
+            seen.add(label);
+            out.push(`${e.tagName.toLowerCase()}${input.type ? `[${input.type}]` : ""}: ${label}`);
+            if (out.length >= 25) break;
+          }
+          return out;
+        })
+        .catch(() => [] as string[]);
+      return [
+        `URL: ${scrubUrl(url)}`,
+        title ? `Title: ${title}` : "",
+        `Visible text: ${text}`,
+        elements.length ? `Interactive elements:\n- ${elements.join("\n- ")}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+    };
+
+    const continuePrompt = (round: number, observation: string) => {
+      const failed = steps.filter((s) => s.status === "failed").slice(-8);
+      return [
+        `Charter: ${brief}`,
+        "",
+        `Continuation round ${round} of a live browser QA run. Steps already executed:`,
+        ...steps.map((s) => `- [${s.status}] ${s.label}`),
+        ...(failed.length
+          ? [
+              "",
+              "Failed steps (do NOT repeat them; try a different approach):",
+              ...failed.map((s) => `- ${s.label}: ${truncate(s.result ?? "failed", 120)}`),
+            ]
+          : []),
+        "",
+        "Current page observation:",
+        observation,
+        "",
+        "Return the NEXT 1-5 tooling steps as the same JSON array schema, or [] when the charter is covered.",
+        'Set "target" to a real CSS selector (e.g. "#user-name") or leave it empty; never put prose in "target".',
+        "Do not repeat completed steps. Never click destructive actions (pay, place order, delete, logout).",
+      ].join("\n");
+    };
+
     // 1. Open the target.
     const openStep = await runStep(
       `Open ${host}`,
@@ -722,8 +840,8 @@ export async function runRealExploration(options: RealRunOptions): Promise<RealR
     );
 
     if (openStep.status === "done" && Date.now() < deadline) {
-      if (execution === "planned" && options.plannedSteps) {
-        await executePlanned(page, options.plannedSteps, {
+      if (execution === "planned" && safePlanned.length) {
+        const ctx = {
           brief,
           targetUrl,
           runStep,
@@ -732,10 +850,39 @@ export async function runRealExploration(options: RealRunOptions): Promise<RealR
           markFormSeen: () => {
             formSeen = true;
           },
-          markMainOk: (ok) => {
+          markMainOk: (ok: boolean) => {
             mainContentOk = ok;
           },
-        });
+          ask: options.ask,
+        };
+        await executePlanned(page, safePlanned, ctx);
+        // Agent loop: observe the live page, ask for the next batch, execute.
+        // The browser stays open, so login/cart state carries over.
+        const seen = new Set(safePlanned.map(stepSignature));
+        for (let round = 1; round <= AGENT_ROUNDS && Date.now() < deadline; round++) {
+          if (!options.planner) break;
+          const observation = await observePage();
+          let next: Step[] | null = null;
+          try {
+            next = await options.planner(continuePrompt(round, observation));
+          } catch {
+            next = null;
+          }
+          const safeNext = (next ?? [])
+            .filter((s) => !plannedStepProblem(s, targetUrl, brief))
+            .map(sanitizeTarget)
+            .filter((s) => {
+              const signature = stepSignature(s);
+              if (seen.has(signature)) return false;
+              seen.add(signature);
+              return true;
+            });
+          if (!safeNext.length) break;
+          const before = steps.length;
+          await executePlanned(page, safeNext, ctx);
+          // A round that only failed is a dead end: do not repeat it.
+          if (steps.slice(before).every((s) => s.status === "failed")) break;
+        }
       } else {
         const elements = await inventory().catch(() => [] as InventoryElement[]);
         formSeen = elements.some((el) => el.kind === "input");
@@ -871,6 +1018,25 @@ export async function runRealExploration(options: RealRunOptions): Promise<RealR
       );
     }
 
+    // A successful sign-in is worth reusing next time (cookies/tokens only,
+    // stored locally under the gitignored data dir, never exposed via API).
+    if (
+      options.authStatePath &&
+      steps.some(
+        (s) =>
+          s.tool === "click" &&
+          s.status === "done" &&
+          /sign ?in|log ?in|login/i.test(s.label),
+      )
+    ) {
+      try {
+        mkdirSync(dirname(options.authStatePath), { recursive: true });
+        await context.storageState({ path: options.authStatePath });
+      } catch {
+        // Best-effort: a failed save must not fail the run.
+      }
+    }
+
     const video = page.video();
     await context.close().catch(() => undefined);
     if (video) {
@@ -933,18 +1099,40 @@ async function executePlanned(
     deadline: number;
     markFormSeen: () => void;
     markMainOk: (ok: boolean) => void;
+    ask?: (prompt: string) => Promise<string>;
   },
 ): Promise<void> {
   const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const nameOf = (label: string, verb: RegExp) => label.replace(verb, "").trim();
-  /** Use a planned target as a CSS selector when it looks like one. */
-  const selectorFor = (target?: string): string | null => {
-    if (!target || target.includes("://")) return null;
-    if (/^[#.[]/.test(target)) return target;
-    if (/^[a-z][\w-]*(?:\[|#|\.|:)/i.test(target)) return target;
-    return null;
+  /** Ask the model to judge an assertion from the live page text. */
+  const aiJudge = async (
+    assertion: string,
+  ): Promise<{ ok: boolean; reason: string } | null> => {
+    if (!ctx.ask) return null;
+    const observed = await page
+      .evaluate(() => ({
+        url: location.href,
+        text: (document.body?.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 2_500),
+      }))
+      .catch(() => ({ url: page.url(), text: "" }));
+    const prompt = [
+      "You verify one QA assertion against a live web page. Judge only from the observation.",
+      `Assertion: ${assertion}`,
+      `URL: ${observed.url}`,
+      `Visible text: ${observed.text}`,
+      'Reply ONLY with JSON: {"ok": true|false, "reason": "<short reason>"}',
+    ].join("\n");
+    try {
+      const answer = await ctx.ask(prompt);
+      const match = answer.match(/\{[\s\S]*\}/);
+      const parsed = JSON.parse(match ? match[0] : "{}") as { ok?: unknown; reason?: unknown };
+      if (typeof parsed.ok !== "boolean") return null;
+      return { ok: parsed.ok, reason: String(parsed.reason ?? "") };
+    } catch {
+      return null;
+    }
   };
-  for (const plannedStep of planned.slice(0, 10)) {
+  for (const plannedStep of planned.slice(0, MAX_PLANNED_STEPS)) {
     if (Date.now() >= ctx.deadline) break;
     const label = plannedStep.label || plannedStep.action || "";
     if (plannedStep.tool === "navigate") continue; // Open already ran.
@@ -968,13 +1156,26 @@ async function executePlanned(
         plannedStep.target,
         isPassword ? MASKED_VALUE : value,
         async () => {
-          const selector = selectorFor(plannedStep.target);
+          const selector = selectorForTarget(plannedStep.target);
           const byLabel = page.getByLabel(new RegExp(escapeRegExp(field), "i")).first();
+          const byPlaceholder = page.getByPlaceholder(new RegExp(escapeRegExp(field), "i")).first();
+          // Structural fallback when labels do not match: field type/semantics.
+          const byStructure = isPassword
+            ? page.locator('input[type="password"]').first()
+            : /e-?mail/i.test(field)
+              ? page
+                  .locator('input[type="email"], input[autocomplete="email"], input[name*="email" i]')
+                  .first()
+              : /user|login/i.test(field)
+                ? page.locator('input[autocomplete="username"], input[name*="user" i]').first()
+                : page.locator('input[type="text"], input:not([type]), textarea').first();
           const locator = selector
             ? page.locator(selector).first()
             : (await byLabel.count())
               ? byLabel
-              : page.getByPlaceholder(new RegExp(escapeRegExp(field), "i")).first();
+              : (await byPlaceholder.count())
+                ? byPlaceholder
+                : byStructure;
           await locator.fill(value, { timeout: ACTION_TIMEOUT_MS });
           return "Field accepted the value.";
         },
@@ -982,16 +1183,20 @@ async function executePlanned(
     } else if (plannedStep.tool === "click") {
       const name = nameOf(label, /^click\s+/i) || label;
       await ctx.runStep(label, "click", detail, plannedStep.target, undefined, async () => {
-        const selector = selectorFor(plannedStep.target);
+        const selector = selectorForTarget(plannedStep.target);
         if (selector) {
           await page.locator(selector).first().click({ timeout: ACTION_TIMEOUT_MS });
         } else {
           const button = page
             .getByRole("button", { name: new RegExp(escapeRegExp(name), "i") })
             .first();
+          const link = page.getByRole("link", { name: new RegExp(escapeRegExp(name), "i") }).first();
+          // Structural fallback: the page's primary submit control.
           const locator = (await button.count())
             ? button
-            : page.getByRole("link", { name: new RegExp(escapeRegExp(name), "i") }).first();
+            : (await link.count())
+              ? link
+              : page.locator('button[type="submit"], input[type="submit"]').first();
           await locator.click({ timeout: ACTION_TIMEOUT_MS });
         }
         await ctx.settle();
@@ -1003,24 +1208,53 @@ async function executePlanned(
       });
     } else if (plannedStep.tool === "assert") {
       await ctx.runStep(label, "assert", detail, plannedStep.target, undefined, async () => {
-        const selector = selectorFor(plannedStep.target);
+        const selector = selectorForTarget(plannedStep.target);
+        const expected = (plannedStep.value ?? "").trim();
         if (selector) {
           const locator = page.locator(selector).first();
           const count = await locator.count();
-          const wantAbsent = /absent|not visible|hidden/i.test(plannedStep.value ?? "");
+          const wantAbsent = /absent|not visible|hidden|missing/i.test(expected);
           if (wantAbsent) {
             if (count) throw new Error(`${selector} should be absent but is present`);
             return "Selector is absent as expected.";
           }
-          if (!count) throw new Error(`${selector} was not found`);
+          if (!count) {
+            const ai = await aiJudge(`${label}. Expected ${selector} to be present.`);
+            if (ai?.ok) return `AI check passed: ${ai.reason}`;
+            throw new Error(ai ? `AI check failed: ${ai.reason}` : `${selector} was not found`);
+          }
           await locator.waitFor({ state: "visible", timeout: ACTION_TIMEOUT_MS });
+          const stateWord =
+            !expected || /^(visible|present|exists|shown|displayed)$/i.test(expected);
+          if (!stateWord) {
+            // A non-state value is the expected text of the element.
+            const actual = ((await locator.innerText().catch(() => "")) || "").trim();
+            if (!actual.toLowerCase().includes(expected.toLowerCase())) {
+              const ai = await aiJudge(
+                `${label}. Expected ${selector} to contain "${expected}"; it shows "${actual}".`,
+              );
+              if (ai?.ok) return `AI check passed: ${ai.reason}`;
+              throw new Error(
+                ai
+                  ? `AI check failed: ${ai.reason}`
+                  : `expected "${truncate(expected, 60)}" in ${selector}, got "${truncate(actual, 60)}"`,
+              );
+            }
+            return `Selector text contains "${truncate(expected, 60)}".`;
+          }
           return "Selector is visible.";
         }
         const body = await page.evaluate(() => (document.body?.textContent ?? "").trim());
         ctx.markMainOk(body.length > 0);
         const wanted = (plannedStep.target ?? "").replace(/^main\s*\(|\)$/gi, "").trim();
         if (wanted && wanted.length > 2 && !body.toLowerCase().includes(wanted.toLowerCase())) {
-          throw new Error(`"${truncate(wanted, 60)}" was not found in the page text`);
+          const ai = await aiJudge(`${label}. Expected the page to show: ${wanted}`);
+          if (ai?.ok) return `AI check passed: ${ai.reason}`;
+          throw new Error(
+            ai
+              ? `AI check failed: ${ai.reason}`
+              : `"${truncate(wanted, 60)}" was not found in the page text`,
+          );
         }
         if (!body) throw new Error("page body is empty");
         return "Check passed against the live page text.";
@@ -1086,7 +1320,7 @@ function buildFindings(input: {
   }
   const seenConsole = new Set<string>();
   for (const log of consoleLogs) {
-    if (log.level !== "error" || seenConsole.has(log.text) || findings.length >= 8) continue;
+    if (log.level !== "error" || seenConsole.has(log.text) || findings.length >= MAX_EVIDENCE_FINDINGS) continue;
     seenConsole.add(log.text);
     if (/^Failed to load resource|Permissions policy violation/.test(log.text)) continue; // browser/network noise
     findings.push(
@@ -1105,7 +1339,7 @@ function buildFindings(input: {
   }
   const seenNetwork = new Set<string>();
   for (const log of networkLogs) {
-    if (log.status === null || log.status < 400 || findings.length >= 8) continue;
+    if (log.status === null || log.status < 400 || findings.length >= MAX_EVIDENCE_FINDINGS) continue;
     let path = log.url;
     try {
       path = new URL(log.url).pathname;
@@ -1136,7 +1370,7 @@ function buildFindings(input: {
     if (seenNetwork.size >= 3) break;
   }
   for (const step of steps) {
-    if (step.status !== "failed" || step.tool !== "assert" || findings.length >= 8) continue;
+    if (step.status !== "failed" || step.tool !== "assert" || findings.length >= MAX_EVIDENCE_FINDINGS) continue;
     if (/no console or network errors/.test(step.label)) continue; // covered above
     findings.push(
       evidenceFinding({

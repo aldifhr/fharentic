@@ -161,7 +161,7 @@ export const STATIC_FEATURES: FeatureInfo[] = [
     area: "Provisioned OTP inbox",
     detail: "Automatic email/SMS one-time codes",
     status: "not-available",
-    reason: "Not available — no inbox is provisioned; OTP codes are entered manually by Aldi.",
+    reason: "Not available — no inbox is provisioned; OTP codes are entered manually.",
   },
   {
     id: "pr-posting",
@@ -169,7 +169,7 @@ export const STATIC_FEATURES: FeatureInfo[] = [
     detail: "Posting results to the pull request",
     status: "not-available",
     reason:
-      "Not available — the Markdown summary is copy-paste only; posting needs Aldi's explicit per-post approval.",
+      "Not available — the Markdown summary is copy-paste only; posting needs explicit per-post approval.",
   },
 ];
 

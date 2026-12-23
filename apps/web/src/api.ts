@@ -4,7 +4,6 @@ import type {
   Rule,
   Session,
   Settings,
-  WorkspaceList,
 } from "@fharentic/shared/types";
 import {
   type Analytics,
@@ -27,6 +26,12 @@ import {
   type TestSuite,
   type TriageProposal,
 } from "./features";
+import {
+  ModelsResponseSchema,
+  ProvidersResponseSchema,
+  SettingsSchema,
+  WorkspaceListSchema,
+} from "./schemas";
 
 /**
  * Every request — including DELETE and body-less POSTs — carries
@@ -56,20 +61,32 @@ export const api = {
       body: JSON.stringify({ prompt, platform, mode, providerId, model }),
     }),
   deleteSession: (id: string) => req(`/api/sessions/${enc(id)}`, { method: "DELETE" }),
-  workspaces: (signal?: AbortSignal) => req<WorkspaceList>("/api/workspaces", { signal }),
-  createWorkspace: (name: string) =>
-    req<WorkspaceList>("/api/workspaces", { method: "POST", body: JSON.stringify({ name }) }),
-  switchWorkspace: (name: string) =>
-    req<WorkspaceList>("/api/workspaces/active", {
-      method: "PUT",
-      body: JSON.stringify({ name }),
+  rerunWithCredentials: (id: string, credentials: { username?: string; password: string }) =>
+    req(`/api/sessions/${enc(id)}/credentials`, {
+      method: "POST",
+      body: JSON.stringify(credentials),
     }),
-  deleteWorkspace: (name: string) =>
-    req<WorkspaceList>(`/api/workspaces/${enc(name)}`, { method: "DELETE" }),
-  providers: (signal?: AbortSignal) =>
-    req<{ providers: Provider[]; activeProviderId: string }>("/api/providers", { signal }),
-  providerModels: (id: string, signal?: AbortSignal) =>
-    req<{ models: string[] }>(`/api/providers/${enc(id)}/models`, { signal }),
+  workspaces: async (signal?: AbortSignal) =>
+    WorkspaceListSchema.parse(await req("/api/workspaces", { signal })),
+  createWorkspace: async (name: string) =>
+    WorkspaceListSchema.parse(
+      await req("/api/workspaces", { method: "POST", body: JSON.stringify({ name }) }),
+    ),
+  switchWorkspace: async (name: string) =>
+    WorkspaceListSchema.parse(
+      await req("/api/workspaces/active", {
+        method: "PUT",
+        body: JSON.stringify({ name }),
+      }),
+    ),
+  deleteWorkspace: async (name: string) =>
+    WorkspaceListSchema.parse(
+      await req(`/api/workspaces/${enc(name)}`, { method: "DELETE" }),
+    ),
+  providers: async (signal?: AbortSignal) =>
+    ProvidersResponseSchema.parse(await req("/api/providers", { signal })),
+  providerModels: async (id: string, signal?: AbortSignal) =>
+    ModelsResponseSchema.parse(await req(`/api/providers/${enc(id)}/models`, { signal })),
   addProvider: (p: { name: string; baseUrl: string; model: string; apiKey: string }) =>
     req<Provider>("/api/providers", { method: "POST", body: JSON.stringify(p) }),
   updateProvider: (id: string, p: Record<string, string>) =>
@@ -87,9 +104,10 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ text }),
     }),
-  settings: (signal?: AbortSignal) => req<Settings>("/api/settings", { signal }),
-  saveSettings: (s: Settings) =>
-    req<Settings>("/api/settings", { method: "PUT", body: JSON.stringify(s) }),
+  settings: async (signal?: AbortSignal) =>
+    SettingsSchema.parse(await req("/api/settings", { signal })),
+  saveSettings: async (s: Settings) =>
+    SettingsSchema.parse(await req("/api/settings", { method: "PUT", body: JSON.stringify(s) })),
   checklist: (signal?: AbortSignal) => req<Record<string, boolean>>("/api/checklist", { signal }),
   saveChecklist: (c: Record<string, boolean>) =>
     req<Record<string, boolean>>("/api/checklist", {

@@ -16,7 +16,7 @@ import { Composer, StepRow } from "./components/shared";
 import { ErrorProvider } from "./errors";
 import { useSession } from "./hooks";
 import { Palette } from "./views/Palette";
-import { EvidencePanel, FindingDetail, TestCaseDetail } from "./views/PaneDetails";
+import { EvidencePanel, FindingDetail, TestCaseDetail } from "./views/pane";
 import { RunsView } from "./views/RunsView";
 import { SessionDetail } from "./views/SessionDetail";
 import { SessionsView } from "./views/SessionsView";
@@ -613,6 +613,40 @@ describe("L7: keyboard access and honest dead controls", () => {
     );
     await waitFor(() => expect(refresh).toHaveBeenCalled());
     expect(go).toHaveBeenCalledWith("sessions");
+  });
+
+  it("re-runs with credentials and never keeps the password in the form", async () => {
+    const session = makeSession({ targetUrl: "https://example.test/", runMode: "real" });
+    const calls: { url: string; init?: RequestInit }[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        calls.push({ url, init });
+        return jsonResponse(session);
+      }),
+    );
+    render(<SessionDetail id="s1" go={() => {}} refresh={async () => {}} />, { wrapper });
+
+    fireEvent.click(await screen.findByRole("button", { name: /Use test credentials/ }));
+    fireEvent.change(screen.getByLabelText("Test username"), {
+      target: { value: "standard_user" },
+    });
+    fireEvent.change(screen.getByLabelText("Test password"), {
+      target: { value: "secret_sauce" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Re-run with credentials" }));
+
+    await waitFor(() => {
+      const post = calls.find(
+        (c) => c.url === "/api/sessions/s1/credentials" && c.init?.method === "POST",
+      );
+      expect(post).toBeTruthy();
+      expect(JSON.parse(post?.init?.body as string)).toEqual({
+        username: "standard_user",
+        password: "secret_sauce",
+      });
+    });
+    await waitFor(() => expect(screen.queryByLabelText("Test password")).toBeNull());
   });
 
   it("finding detail copies the fix prompt and reports status changes", async () => {

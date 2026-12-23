@@ -171,6 +171,18 @@ describe("sessions contract", () => {
     expect(shot.type).toContain("image/png");
   });
 
+  it("rejects credential re-runs for unknown or URL-less sessions", async () => {
+    const { json: sessions } = await call("GET", "/api/sessions");
+    const plain = sessions.find((s: { targetUrl?: string }) => !s.targetUrl);
+    expect(
+      (await call("POST", `/api/sessions/${plain.id}/credentials`, { password: "x" })).status,
+    ).toBe(400);
+    expect((await call("POST", "/api/sessions/nope/credentials", { password: "x" })).status).toBe(
+      404,
+    );
+    expect((await call("POST", `/api/sessions/${plain.id}/credentials`, {})).status).toBe(400);
+  });
+
   it("exports the Markdown report", async () => {
     const { json: sessions } = await call("GET", "/api/sessions");
     const report = await call("GET", `/api/sessions/${sessions[0].id}/report.md`);
