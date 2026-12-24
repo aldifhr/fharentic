@@ -60,7 +60,7 @@ export function SessionTimeline({
             screenshotUrl={
               s.tool === "screenshot" && /screenshot captured/i.test(s.result ?? "")
                 ? api.sessionScreenshotUrl(id)
-                : undefined
+                : api.sessionScreenshotUrl(id, s.id)
             }
           />
         ))}

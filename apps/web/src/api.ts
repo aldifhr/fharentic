@@ -54,7 +54,8 @@ export const api = {
   sessions: (signal?: AbortSignal) => req<Session[]>("/api/sessions", { signal }),
   session: (id: string, signal?: AbortSignal) =>
     req<Session>(`/api/sessions/${enc(id)}`, { signal }),
-  sessionScreenshotUrl: (id: string) => `/api/sessions/${enc(id)}/screenshot`,
+  sessionScreenshotUrl: (id: string, stepId?: string) =>
+    `/api/sessions/${enc(id)}/screenshot${stepId ? `?step=${enc(stepId)}` : ""}`,
   createSession: (prompt: string, platform: string, mode: string, providerId?: string, model?: string) =>
     req<Session>("/api/sessions", {
       method: "POST",

@@ -2,7 +2,12 @@ import { Effect, ManagedRuntime } from "effect";
 import { describe, expect, it } from "vitest";
 import type { StoredProvider } from "../src/domain.js";
 import { ApiError } from "../src/errors.js";
-import { commandExists, ProviderRegistry, ProviderRegistryLive } from "../src/providers.js";
+import {
+  commandExists,
+  parseToolingStepList,
+  ProviderRegistry,
+  ProviderRegistryLive,
+} from "../src/providers.js";
 import { CreateSessionBody, checked, decodeBody, SessionSchema } from "../src/schemas.js";
 
 const provider = (patch: Partial<StoredProvider>): StoredProvider => ({
@@ -65,6 +70,33 @@ describe("provider registry", () => {
     );
     expect(result.steps).toBeNull();
     expect(result.planNote).toContain("fell back to the simulated plan");
+  });
+});
+
+describe("parseToolingStepList", () => {
+  it("prefers the human label when a planner puts the tool name in action", () => {
+    const steps = parseToolingStepList(
+      JSON.stringify([
+        {
+          label: "Type into Username",
+          detail: "Enter the user name",
+          action: "type",
+          tool: "type",
+          target: "#user-name",
+          value: "standard_user",
+        },
+        {
+          label: "Click Sign In",
+          detail: "Submit",
+          action: "Click Sign In",
+          tool: "click",
+          target: "#login-button",
+        },
+      ]),
+    );
+    expect(steps[0]?.label).toBe("Type into Username");
+    expect(steps[0]?.tool).toBe("type");
+    expect(steps[1]?.label).toBe("Click Sign In");
   });
 });
 

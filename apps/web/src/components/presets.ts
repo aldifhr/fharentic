@@ -1,10 +1,9 @@
-import { Bug, Globe, Layers, Monitor, ShieldAlert, Smartphone, Zap } from "lucide-react";
+import { Bug, Globe, Layers, ShieldAlert, Smartphone, Zap } from "lucide-react";
 
 export const PLATFORMS = [
   { name: "Web", icon: Globe },
   { name: "iOS", icon: Smartphone },
   { name: "Android", icon: Smartphone },
-  { name: "macOS", icon: Monitor },
 ] as const;
 
 export const SUGGESTIONS = [

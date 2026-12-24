@@ -119,7 +119,7 @@ function seed(): StoredDb {
     ],
     knowledge: [
       { id: id(), group: "Product", title: "Checkout rules", body: "One voucher per order. Tax is calculated after discount." },
-      { id: id(), group: "Product", title: "Supported platforms", body: "Web first, then iOS and Android. macOS is internal only." },
+      { id: id(), group: "Product", title: "Supported platforms", body: "Web first, then iOS and Android." },
       { id: id(), group: "Engineering", title: "Test accounts", body: "Demo account reference: staging QA user (password in your password manager — never stored here). Never use production data." },
       { id: id(), group: "Engineering", title: "Release checklist", body: "Smoke the login, checkout, and report flows before every release." },
     ],
@@ -299,7 +299,7 @@ const server = createServer(async (req, res) => {
       const body = await readJson(req);
       const prompt = String(body.prompt ?? "").trim();
       if (!prompt) return send(res, 400, { error: "prompt is required" });
-      const platform = (["Web", "iOS", "Android", "macOS"].includes(String(body.platform))
+      const platform = (["Web", "iOS", "Android"].includes(String(body.platform))
         ? String(body.platform) : "Web") as Platform;
       const provider = db.providers.find((p) => p.id === String(body.providerId ?? db.activeProviderId))
         ?? db.providers[0];

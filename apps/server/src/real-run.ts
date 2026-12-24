@@ -1,4 +1,13 @@
-import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import type { ConsoleLog, Finding, NetworkLog, Step } from "@fharentic/shared/types";
@@ -22,7 +31,7 @@ import { evidenceFinding, id, MASKED_VALUE, MAX_PLANNED_STEPS, now, toolStep } f
 const MAX_LOG_ENTRIES = 500;
 const ACTION_TIMEOUT_MS = 5_000;
 const NAV_TIMEOUT_MS = 15_000;
-const DEFAULT_TOTAL_TIMEOUT_MS = 90_000;
+const DEFAULT_TOTAL_TIMEOUT_MS = 300_000;
 /** Cap on evidence findings per run so a noisy page cannot flood the report. */
 const MAX_EVIDENCE_FINDINGS = 8;
 /** Continuation rounds of observe → plan → execute after the first batch. */
@@ -102,9 +111,11 @@ export function extractBriefUrl(brief: string): BriefUrl {
 /** Explicit credentials from the brief, if any. Password is never persisted. */
 export function extractCredentials(brief: string): { email?: string; password?: string } {
   const email = brief.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/)?.[0];
-  const password = brief.match(
+  const rawPassword = brief.match(
     /(?:password|passwd|kata sandi)\s*(?:is|:|=)\s*["']?([^\s"',;]+)/i,
   )?.[1];
+  // A sentence-final "." or "," belongs to the prose, not the password.
+  const password = rawPassword?.replace(/[.,;:!?)\]]+$/, "");
   return {
     ...(email ? { email } : {}),
     ...(password && password !== MASKED_VALUE ? { password } : {}),
@@ -385,6 +396,8 @@ export interface RealRunOptions {
   ask?: (prompt: string) => Promise<string>;
   /** Load/save the workspace's saved browser auth state at this path. */
   authStatePath?: string | null;
+  /** Preload the saved auth state (false when this run logs in fresh). */
+  loadAuthState?: boolean;
   onProgress?: (snapshot: RealRunSnapshot) => Promise<void>;
   totalTimeoutMs?: number;
 }
@@ -444,6 +457,7 @@ export async function runRealExploration(options: RealRunOptions): Promise<RealR
   let droppedLogs = 0;
   let loadOk = false;
   let formSeen = false;
+  let pageRef: Page | null = null;
   let mainContentOk = false;
   let videoError: string | null = null;
 
@@ -543,6 +557,20 @@ export async function runRealExploration(options: RealRunOptions): Promise<RealR
     step.problem =
       step.status === "failed" ||
       hasProblemEvidence(consoleLogs.slice(consoleBefore), networkLogs.slice(networkBefore));
+    // Per-step evidence screenshot (the final screenshot step covers the
+    // run-level image). Best-effort: a capture failure never fails the step.
+    if (tool !== "screenshot" && pageRef) {
+      try {
+        const shotDir = join(dataDir, "screenshots");
+        mkdirSync(shotDir, { recursive: true });
+        await pageRef.screenshot({
+          path: join(shotDir, `${sessionId}-${step.id}.png`),
+          timeout: ACTION_TIMEOUT_MS,
+        });
+      } catch {
+        // Page may be navigating/crashed; evidence is best-effort.
+      }
+    }
     await flush(true);
     return step;
   };
@@ -624,15 +652,48 @@ export async function runRealExploration(options: RealRunOptions): Promise<RealR
     // Reuse the workspace's saved browser session when the brief wants a
     // signed-in area but gives no password to log in with.
     const savedAuth =
-      options.authStatePath && existsSync(options.authStatePath)
+      options.authStatePath &&
+      options.loadAuthState !== false &&
+      existsSync(options.authStatePath)
         ? options.authStatePath
         : undefined;
+    // Playwright's storageState carries cookies + localStorage only; some
+    // apps (saucedemo) keep the signed-in user in sessionStorage, so carry
+    // those entries along in the same file and replay them before scripts.
+    let savedSessionStorage: Record<string, Record<string, string>> | null = null;
+    if (savedAuth) {
+      try {
+        const parsed = JSON.parse(readFileSync(savedAuth, "utf8")) as {
+          __sessionStorage?: Record<string, Record<string, string>>;
+        };
+        if (parsed.__sessionStorage) savedSessionStorage = parsed.__sessionStorage;
+      } catch {
+        savedSessionStorage = null;
+      }
+    }
     const context = await browser.newContext({
       viewport: { width: 1280, height: 720 },
       recordVideo: { dir: recordDir, size: { width: 1280, height: 720 } },
       ...(savedAuth ? { storageState: savedAuth } : {}),
     });
     const page = await context.newPage();
+    pageRef = page;
+    if (savedSessionStorage) {
+      const entriesByOrigin = savedSessionStorage;
+      await context
+        .addInitScript((byOrigin: Record<string, Record<string, string>>) => {
+          try {
+            const entries = byOrigin[window.location.origin];
+            if (!entries) return;
+            for (const [key, value] of Object.entries(entries)) {
+              window.sessionStorage.setItem(key, value);
+            }
+          } catch {
+            // Storage unavailable in this frame; the run continues signed-out.
+          }
+        }, entriesByOrigin)
+        .catch(() => undefined);
+    }
     page.setDefaultTimeout(ACTION_TIMEOUT_MS);
     page.on("console", (msg) => pushConsole(msg.type(), msg.text()));
     page.on("pageerror", (err) => pushConsole("error", `Page error: ${err.message}`));
@@ -813,6 +874,7 @@ export async function runRealExploration(options: RealRunOptions): Promise<RealR
         observation,
         "",
         "Return the NEXT 1-5 tooling steps as the same JSON array schema, or [] when the charter is covered.",
+        "Assertions must encode the CORRECT expected outcome (from the charter), never describe the current page as-is; if the page contradicts the charter, assert the charter outcome so the failure is recorded as a bug.",
         'Set "target" to a real CSS selector (e.g. "#user-name") or leave it empty; never put prose in "target".',
         "Do not repeat completed steps. Never click destructive actions (pay, place order, delete, logout).",
       ].join("\n");
@@ -863,10 +925,17 @@ export async function runRealExploration(options: RealRunOptions): Promise<RealR
           if (!options.planner) break;
           const observation = await observePage();
           let next: Step[] | null = null;
-          try {
-            next = await options.planner(continuePrompt(round, observation));
-          } catch {
-            next = null;
+          // One retry: planner CLIs fail transiently (quota hiccups, slow
+          // starts); a single retry keeps a good run from ending early.
+          for (let attempt = 0; attempt < 2 && !next?.length && Date.now() < deadline; attempt++) {
+            try {
+              next = await options.planner(continuePrompt(round, observation));
+            } catch {
+              next = null;
+            }
+            if (!next?.length && attempt === 0) {
+              await page.waitForTimeout(1_500).catch(() => undefined);
+            }
           }
           const safeNext = (next ?? [])
             .filter((s) => !plannedStepProblem(s, targetUrl, brief))
@@ -1020,18 +1089,39 @@ export async function runRealExploration(options: RealRunOptions): Promise<RealR
 
     // A successful sign-in is worth reusing next time (cookies/tokens only,
     // stored locally under the gitignored data dir, never exposed via API).
-    if (
-      options.authStatePath &&
-      steps.some(
-        (s) =>
-          s.tool === "click" &&
-          s.status === "done" &&
-          /sign ?in|log ?in|login/i.test(s.label),
-      )
-    ) {
+    // Detected structurally (password typed, then a click) so a degenerate
+    // planner label cannot suppress the save.
+    const passwordTypedAt = steps.findIndex(
+      (s) => s.tool === "type" && s.status === "done" && /password/i.test(`${s.label} ${s.target ?? ""}`),
+    );
+    const signedIn =
+      passwordTypedAt >= 0 &&
+      steps
+        .slice(passwordTypedAt + 1)
+        .some((s) => s.tool === "click" && s.status === "done");
+    if (options.authStatePath && signedIn) {
       try {
         mkdirSync(dirname(options.authStatePath), { recursive: true });
         await context.storageState({ path: options.authStatePath });
+        // sessionStorage is not part of storageState; carry it alongside.
+        const sessionEntries = await page
+          .evaluate(() => {
+            const out: Record<string, string> = {};
+            for (let i = 0; i < window.sessionStorage.length; i++) {
+              const key = window.sessionStorage.key(i);
+              if (key) out[key] = window.sessionStorage.getItem(key) ?? "";
+            }
+            return out;
+          })
+          .catch(() => ({} as Record<string, string>));
+        if (Object.keys(sessionEntries).length) {
+          const raw = JSON.parse(readFileSync(options.authStatePath, "utf8")) as Record<
+            string,
+            unknown
+          >;
+          raw.__sessionStorage = { [new URL(page.url()).origin]: sessionEntries };
+          writeFileSync(options.authStatePath, JSON.stringify(raw));
+        }
       } catch {
         // Best-effort: a failed save must not fail the run.
       }
@@ -1135,8 +1225,38 @@ async function executePlanned(
   for (const plannedStep of planned.slice(0, MAX_PLANNED_STEPS)) {
     if (Date.now() >= ctx.deadline) break;
     const label = plannedStep.label || plannedStep.action || "";
-    if (plannedStep.tool === "navigate") continue; // Open already ran.
     const detail = plannedStep.detail || label;
+    if (plannedStep.tool === "navigate") {
+      // Mid-plan navigation/reload (the opening navigation already ran, so
+      // landing on the current URL again is a no-op unless a reload is meant).
+      const wantsReload = /reload|refresh/i.test(`${label} ${plannedStep.value ?? ""}`);
+      const rawTarget = plannedStep.target ?? "";
+      let url = ctx.targetUrl;
+      try {
+        url = rawTarget
+          ? new URL(rawTarget.startsWith("http") ? rawTarget : `https://${rawTarget}`, ctx.targetUrl)
+              .href
+          : ctx.targetUrl;
+      } catch {
+        url = ctx.targetUrl;
+      }
+      await ctx.runStep(label, "navigate", detail, plannedStep.target, undefined, async () => {
+        if (wantsReload) {
+          await page.reload({ waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
+          await ctx.settle();
+          return `Reloaded ${scrubUrl(page.url())}.`;
+        }
+        if (page.url() === url) return `Already at ${scrubUrl(url)}.`;
+        await page.goto(url, { waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
+        await ctx.settle();
+        return `Navigated to ${scrubUrl(page.url())}.`;
+      });
+      continue;
+    }
+    // A "check" step phrased as an assertion ("Check that …") is an assert;
+    // otherwise it is a checkbox/radio action handled below.
+    const effectiveTool =
+      plannedStep.tool === "check" && /^check that\b/i.test(label) ? "assert" : plannedStep.tool;
     if (plannedStep.tool === "type") {
       const field = nameOf(label, /^type into\s+/i) || "field";
       const isPassword = /password/i.test(`${label} ${plannedStep.target ?? ""}`);
@@ -1159,6 +1279,15 @@ async function executePlanned(
           const selector = selectorForTarget(plannedStep.target);
           const byLabel = page.getByLabel(new RegExp(escapeRegExp(field), "i")).first();
           const byPlaceholder = page.getByPlaceholder(new RegExp(escapeRegExp(field), "i")).first();
+          // Semantic attribute match on the human field name (name/id/placeholder).
+          const safeField = field.replace(/["\\]/g, "");
+          const byAttribute = safeField
+            ? page
+                .locator(
+                  `input[name*="${safeField}" i], input[id*="${safeField}" i], input[placeholder*="${safeField}" i], textarea[name*="${safeField}" i]`,
+                )
+                .first()
+            : byPlaceholder;
           // Structural fallback when labels do not match: field type/semantics.
           const byStructure = isPassword
             ? page.locator('input[type="password"]').first()
@@ -1175,38 +1304,64 @@ async function executePlanned(
               ? byLabel
               : (await byPlaceholder.count())
                 ? byPlaceholder
-                : byStructure;
+                : (await byAttribute.count())
+                  ? byAttribute
+                  : byStructure;
+          const box = await locator.boundingBox().catch(() => null);
           await locator.fill(value, { timeout: ACTION_TIMEOUT_MS });
-          return "Field accepted the value.";
+          return box
+            ? `Field accepted the value (at ${Math.round(box.x)},${Math.round(box.y)}).`
+            : "Field accepted the value.";
         },
       );
     } else if (plannedStep.tool === "click") {
       const name = nameOf(label, /^click\s+/i) || label;
       await ctx.runStep(label, "click", detail, plannedStep.target, undefined, async () => {
         const selector = selectorForTarget(plannedStep.target);
-        if (selector) {
-          await page.locator(selector).first().click({ timeout: ACTION_TIMEOUT_MS });
-        } else {
-          const button = page
-            .getByRole("button", { name: new RegExp(escapeRegExp(name), "i") })
-            .first();
-          const link = page.getByRole("link", { name: new RegExp(escapeRegExp(name), "i") }).first();
-          // Structural fallback: the page's primary submit control.
-          const locator = (await button.count())
-            ? button
-            : (await link.count())
-              ? link
-              : page.locator('button[type="submit"], input[type="submit"]').first();
-          await locator.click({ timeout: ACTION_TIMEOUT_MS });
+        // Resolve the human description the Mo way: role + accessible name,
+        // then visible text, then the page's primary submit control.
+        const locator = selector
+          ? page.locator(selector).first()
+          : await (async () => {
+              const button = page
+                .getByRole("button", { name: new RegExp(escapeRegExp(name), "i") })
+                .first();
+              if (await button.count()) return button;
+              const link = page
+                .getByRole("link", { name: new RegExp(escapeRegExp(name), "i") })
+                .first();
+              if (await link.count()) return link;
+              const byText = page.getByText(new RegExp(escapeRegExp(name), "i")).first();
+              if (await byText.count()) return byText;
+              return page.locator('button[type="submit"], input[type="submit"]').first();
+            })();
+        const box = await locator.boundingBox().catch(() => null);
+        if (/^hover\b/i.test(label)) {
+          await locator.hover({ timeout: ACTION_TIMEOUT_MS });
+          await ctx.settle();
+          return `Hovered; now at ${page.url()}${box ? ` (target at ${Math.round(box.x)},${Math.round(box.y)})` : ""}.`;
         }
+        await locator.click({ timeout: ACTION_TIMEOUT_MS });
         await ctx.settle();
         if (new URL(page.url()).origin !== new URL(ctx.targetUrl).origin) {
           await page.goBack({ timeout: ACTION_TIMEOUT_MS }).catch(() => undefined);
           return "Left the target origin, went back.";
         }
-        return `Clicked; now at ${page.url()}.`;
+        return `Clicked; now at ${page.url()}${box ? ` (target at ${Math.round(box.x)},${Math.round(box.y)})` : ""}.`;
       });
-    } else if (plannedStep.tool === "assert") {
+    } else if (effectiveTool === "assert") {
+      const expectedRaw = (plannedStep.value ?? "").trim();
+      const aiStatement = /^ai:\s*/i.test(expectedRaw)
+        ? expectedRaw.replace(/^ai:\s*/i, "").trim()
+        : "";
+      if (aiStatement) {
+        await ctx.runStep(label, "assert", detail, plannedStep.target, undefined, async () => {
+          const ai = await aiJudge(aiStatement);
+          if (!ai) throw new Error("AI assertion unavailable (no judge configured)");
+          if (!ai.ok) throw new Error(`AI check failed: ${ai.reason}`);
+          return `AI check passed: ${ai.reason}`;
+        });
+      } else
       await ctx.runStep(label, "assert", detail, plannedStep.target, undefined, async () => {
         const selector = selectorForTarget(plannedStep.target);
         const expected = (plannedStep.value ?? "").trim();
@@ -1259,6 +1414,42 @@ async function executePlanned(
         if (!body) throw new Error("page body is empty");
         return "Check passed against the live page text.";
       });
+    } else if (plannedStep.tool === "select") {
+      const name = nameOf(label, /^(select|choose)\s+/i) || label;
+      await ctx.runStep(label, "select", detail, plannedStep.target, plannedStep.value, async () => {
+        const selector = selectorForTarget(plannedStep.target);
+        const locator = selector
+          ? page.locator(selector).first()
+          : await (async () => {
+              const byLabel = page.getByLabel(new RegExp(escapeRegExp(name), "i")).first();
+              if (await byLabel.count()) return byLabel;
+              return page.locator("select").first();
+            })();
+        const option = (plannedStep.value ?? "").trim();
+        if (!option) throw new Error("no option value planned for select");
+        try {
+          await locator.selectOption({ label: option }, { timeout: ACTION_TIMEOUT_MS });
+        } catch {
+          await locator.selectOption(option, { timeout: ACTION_TIMEOUT_MS });
+        }
+        return `Selected "${truncate(option, 60)}".`;
+      });
+    } else if (effectiveTool === "check") {
+      const name = nameOf(label, /^(check|tick|uncheck)\s+/i) || label;
+      const uncheck = /uncheck|^un/i.test(label) || /uncheck|off|false/i.test(plannedStep.value ?? "");
+      await ctx.runStep(label, "check", detail, plannedStep.target, plannedStep.value, async () => {
+        const selector = selectorForTarget(plannedStep.target);
+        const locator = selector
+          ? page.locator(selector).first()
+          : await (async () => {
+              const byLabel = page.getByLabel(new RegExp(escapeRegExp(name), "i")).first();
+              if (await byLabel.count()) return byLabel;
+              return page.getByRole("checkbox", { name: new RegExp(escapeRegExp(name), "i") }).first();
+            })();
+        if (uncheck) await locator.uncheck({ timeout: ACTION_TIMEOUT_MS });
+        else await locator.check({ timeout: ACTION_TIMEOUT_MS });
+        return uncheck ? "Unchecked." : "Checked.";
+      });
     } else if (plannedStep.tool === "scroll") {
       await ctx.runStep(label, "scroll", detail, plannedStep.target, undefined, async () => {
         await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
@@ -1267,12 +1458,17 @@ async function executePlanned(
         return "Scrolled to the bottom and back.";
       });
     } else if (plannedStep.tool === "wait") {
-      await ctx.runStep(label, "wait", detail, plannedStep.target, undefined, async () => {
+      await ctx.runStep(label, "wait", detail, plannedStep.target, plannedStep.value, async () => {
+        if (/reload|refresh/i.test(`${label} ${plannedStep.value ?? ""}`)) {
+          await page.reload({ waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
+          await ctx.settle();
+          return `Reloaded ${scrubUrl(page.url())}.`;
+        }
         await ctx.settle();
         return "Page settled.";
       });
     }
-    // screenshot/select/check planned steps: the final screenshot step covers evidence.
+    // screenshot planned steps: the final screenshot step covers evidence.
   }
 }
 
@@ -1369,9 +1565,30 @@ function buildFindings(input: {
     findings.push(created);
     if (seenNetwork.size >= 3) break;
   }
+  // Failed checks become findings, de-duplicated by title similarity so one
+  // root cause (e.g. "cart not empty after reset" asserted three ways)
+  // files one bug, not three.
+  const titleTokens = (title: string) =>
+    new Set(
+      title
+        .toLowerCase()
+        .replace(/^(check failed:|check that|assert|verify)\s+/i, "")
+        .replace(/[^a-z0-9 ]/g, " ")
+        .split(/\s+/)
+        .filter((w) => w.length > 2 && !["the", "that", "with", "after", "both", "from"].includes(w)),
+    );
+  const assertTokenSets: Set<string>[] = [];
   for (const step of steps) {
     if (step.status !== "failed" || step.tool !== "assert" || findings.length >= MAX_EVIDENCE_FINDINGS) continue;
     if (/no console or network errors/.test(step.label)) continue; // covered above
+    const tokens = titleTokens(step.label.replace(/^Check that\s+/i, ""));
+    const duplicate = assertTokenSets.some((seenSet) => {
+      const intersection = [...tokens].filter((t) => seenSet.has(t)).length;
+      const union = new Set([...tokens, ...seenSet]).size;
+      return union > 0 && intersection / union >= 0.35;
+    });
+    if (duplicate) continue;
+    assertTokenSets.push(tokens);
     findings.push(
       evidenceFinding({
         title: `Check failed: ${truncate(step.label.replace(/^Check that\s+/i, ""), 80)}`,

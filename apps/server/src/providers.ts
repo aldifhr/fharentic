@@ -148,7 +148,7 @@ const runCliCommand = (command: string, args: readonly string[], timeout: number
 };
 
 const PLAN_SYSTEM_PROMPT =
-  'You plan QA exploratory testing as explicit agent tooling steps. Reply ONLY with a JSON array of 6-10 objects {"label": string, "detail": string, "action": string, "tool": "navigate"|"type"|"click"|"assert"|"wait"|"scroll"|"screenshot"|"select"|"check", "target": string, "value": string}. One action per step: never combine two actions in one step. Label steps like "Open example.com/login", "Type into Email", "Click Sign In", "Check that the dashboard is visible". Never put a real password in "value"; use "••••••••" for sensitive fields.';
+  'You plan QA exploratory testing as explicit agent tooling steps. Reply ONLY with a JSON array of 6-10 objects {"label": string, "detail": string, "action": string, "tool": "navigate"|"type"|"click"|"assert"|"wait"|"scroll"|"screenshot"|"select"|"check", "target": string, "value": string}. One action per step: never combine two actions in one step. Label steps like "Open example.com/login", "Type into Email", "Click Sign In", "Check that the dashboard is visible". Assertions must state the CORRECT expected outcome implied by the charter (e.g. "Check that the cart has no item rows after reset"), never merely describe the current page; a failing assertion is how bugs are recorded. Pair every state-changing action with an assertion of its expected result. For semantic checks that selectors cannot express, use tool "assert" with value starting "AI: " followed by one short plain-English fact. Never put a real password in "value"; use "••••••••" for sensitive fields.';
 
 const planPrompt = (prompt: string) => `${PLAN_SYSTEM_PROMPT}\n\nCharter: ${prompt}`;
 
@@ -165,7 +165,7 @@ const STEP_TOOLS: readonly string[] = [
 ];
 
 /** Parse the tooling-step JSON a planner returns (shared by custom + CLI). */
-const parseToolingStepList = (text: string): Step[] => {
+export const parseToolingStepList = (text: string): Step[] => {
   const match = text.match(/\[[\s\S]*\]/);
   if (!match) throw new Error("provider returned no step list");
   const parsed = JSON.parse(match[0]) as Record<string, unknown>[];
@@ -176,9 +176,16 @@ const parseToolingStepList = (text: string): Step[] => {
   const steps = parsed
     .slice(0, MAX_PLANNED_STEPS)
     .map((x) => {
-      const action = fieldText(x.action, 200) ?? fieldText(x.label, 200) ?? "";
-      const base = step(action, String(x.detail ?? "").slice(0, 1_000));
       const tool = fieldText(x.tool, 20);
+      const labelText = fieldText(x.label, 200);
+      const actionText = fieldText(x.action, 200);
+      // Some planners put the tool name in `action` (e.g. action:"type");
+      // the human label is the one to show and execute against.
+      const action =
+        actionText && !(tool && actionText.toLowerCase() === tool.toLowerCase())
+          ? actionText
+          : (labelText ?? actionText ?? "");
+      const base = step(action, String(x.detail ?? "").slice(0, 1_000));
       const withTooling: Step = {
         ...base,
         ...(tool && STEP_TOOLS.includes(tool) ? { tool: tool as StepTool } : {}),

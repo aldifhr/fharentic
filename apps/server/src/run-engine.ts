@@ -212,20 +212,21 @@ export const makeRunEngineLive = (options: RunEngineOptions = {}) =>
             .filter(Boolean)
             .join("\n");
           const brief = [storedBrief, credentialBrief].filter(Boolean).join("\n");
-          // With no password in the brief, reuse the workspace's saved auth
-          // state (if any) so signed-in areas still work.
+          // Always keep a save target for signed-in briefs, so a fresh
+          // password login refreshes the saved state; only preload it when
+          // this run does not bring its own password.
           const hasPassword = Boolean(extractCredentials(brief || session.prompt).password);
           const wantsSignIn = /\b(login|log in|sign[ -]?in|password|credentials?)\b/i.test(
             brief || session.prompt,
           );
-          const authStatePath =
-            wantsSignIn && !hasPassword
-              ? join(
-                  options.dataDir ?? dirname(store.dbFile),
-                  "auth",
-                  `${(session.workspace || "default").replace(/[^a-zA-Z0-9._-]/g, "_")}.json`,
-                )
-              : null;
+          const authStatePath = wantsSignIn
+            ? join(
+                options.dataDir ?? dirname(store.dbFile),
+                "auth",
+                `${(session.workspace || "default").replace(/[^a-zA-Z0-9._-]/g, "_")}.json`,
+              )
+            : null;
+          const loadAuthState = !hasPassword;
           let plannedSteps = session.steps.filter((s) => s.status === "pending");
           // A follow-up or a credential re-run has no pending steps left:
           // plan again with the new context instead of only re-exploring.
@@ -253,6 +254,7 @@ export const makeRunEngineLive = (options: RunEngineOptions = {}) =>
               dataDir: options.dataDir ?? dirname(store.dbFile),
               plannedSteps: planned,
               authStatePath,
+              loadAuthState,
             });
           const planner = startOptions.planner;
           const asker = startOptions.ask;
@@ -275,6 +277,7 @@ export const makeRunEngineLive = (options: RunEngineOptions = {}) =>
                     }
                   : {}),
                 authStatePath,
+                loadAuthState,
                 onProgress: async (snapshot) => {
                   await Effect.runPromise(
                     store.mutate((draft) => {
@@ -434,9 +437,22 @@ export const makeRunEngineLive = (options: RunEngineOptions = {}) =>
                 }
               } else if (kind === "sign-in") {
                 const creds = extractCredentials(brief || session.prompt);
-                const signInStep = result.steps.find(
-                  (s) => s.tool === "click" && /sign ?in|log ?in|login/i.test(s.label),
+                // Structural detection first (password typed, then a click),
+                // label match as fallback — planner labels can be degenerate.
+                const passwordAt = result.steps.findIndex(
+                  (s) =>
+                    s.tool === "type" &&
+                    /password/i.test(`${s.label} ${s.target ?? ""}`),
                 );
+                const signInStep =
+                  (passwordAt >= 0
+                    ? result.steps
+                        .slice(passwordAt + 1)
+                        .find((s) => s.tool === "click")
+                    : undefined) ??
+                  result.steps.find(
+                    (s) => s.tool === "click" && /sign ?in|log ?in|login/i.test(s.label),
+                  );
                 if (!creds.password) {
                   status = "blocked";
                   note = "Blocked: the brief names sign-in but gives no password.";

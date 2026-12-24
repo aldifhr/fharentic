@@ -2,6 +2,7 @@ import {
   closeSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   readSync,
   statSync,
@@ -650,6 +651,16 @@ export const makeRoutesLive = (projectDir: string = defaultProjectDir()) =>
           } catch {
             // No screenshot on disk.
           }
+          try {
+            const shotDir = join(dirname(store.dbFile), "screenshots");
+            for (const name of readdirSync(shotDir)) {
+              if (name.startsWith(`${sessionId}-`) && name.endsWith(".png")) {
+                unlinkSync(join(shotDir, name));
+              }
+            }
+          } catch {
+            // No per-step screenshots on disk.
+          }
           return yield* json({ ok: true });
         }),
       );
@@ -668,9 +679,10 @@ export const makeRoutesLive = (projectDir: string = defaultProjectDir()) =>
         }),
       );
 
-      // Screenshot of the run, stored next to the database (same guards as the
-      // video: workspace-scoped lookup, no path from the client).
-      yield* add("GET", "/api/sessions/:id/screenshot", () =>
+      // Screenshot of the run (or one step via ?step=<stepId>), stored next
+      // to the database (same guards as the video: workspace-scoped lookup,
+      // step must belong to the session, no path from the client).
+      yield* add("GET", "/api/sessions/:id/screenshot", (req) =>
         Effect.gen(function* () {
           const db = yield* store.db;
           const sessionId = yield* param("id");
@@ -678,7 +690,15 @@ export const makeRoutesLive = (projectDir: string = defaultProjectDir()) =>
             (s) => s.id === sessionId && inWorkspace(s, db.settings),
           );
           if (!session) return yield* Effect.fail(notFound("session not found"));
-          const file = join(dirname(store.dbFile), "screenshots", `${sessionId}.png`);
+          let fileName = `${sessionId}.png`;
+          const stepId = new URL(req.url, "http://localhost").searchParams.get("step");
+          if (stepId) {
+            if (!/^[A-Za-z0-9-]+$/.test(stepId) || !session.steps.some((s) => s.id === stepId)) {
+              return yield* Effect.fail(notFound("screenshot not found"));
+            }
+            fileName = `${sessionId}-${stepId}.png`;
+          }
+          const file = join(dirname(store.dbFile), "screenshots", fileName);
           let info: ReturnType<typeof statSync> | null = null;
           try {
             info = statSync(file);

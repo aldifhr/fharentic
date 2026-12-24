@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft, ArrowRight, ArrowUp, BookOpen, Bug, Check, ChevronDown, ChevronRight,
   Circle, CircleHelp, ClipboardList, FlaskConical, Globe, Home, Layers, Loader2,
-  Menu, Mic, Monitor, Paperclip, Play, Plus, Search, Settings as SettingsIcon,
+  Menu, Mic, Paperclip, Play, Plus, Search, Settings as SettingsIcon,
   ShieldAlert, Smartphone, Sparkles, Trash2, X, Zap, Download,
 } from "lucide-react";
 import { api } from "./api";
@@ -26,7 +26,6 @@ const PLATFORMS = [
   { name: "Web", icon: Globe },
   { name: "iOS", icon: Smartphone },
   { name: "Android", icon: Smartphone },
-  { name: "macOS", icon: Monitor },
 ] as const;
 
 const SUGGESTIONS = [

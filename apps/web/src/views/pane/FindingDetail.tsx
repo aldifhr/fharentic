@@ -37,6 +37,37 @@ function fixPrompt(f: Finding, sessionTitle: string): string {
     .join("\n");
 }
 
+function bugReport(f: Finding, session: RunSession): string {
+  const status = f.status === "open" ? "Needs review" : f.status;
+  const repro = f.repro
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((l, i) => `${i + 1}. ${l.replace(/^\d+[.)]\s*/, "")}`)
+    .join("\n");
+  return [
+    `# ${f.title}`,
+    "",
+    `**Status:** ${status}`,
+    `**Severity:** ${f.severity} · **Area:** ${f.area}`,
+    session.targetUrl ? `**Target:** ${session.targetUrl}` : "",
+    `**Session:** ${session.title} (${session.id})`,
+    session.runMode ? `**Run mode:** ${session.runMode}` : "",
+    "",
+    "## Steps to reproduce",
+    repro || "—",
+    "",
+    "## Expected",
+    f.expected || "—",
+    "",
+    "## Actual",
+    f.actual || f.description || "—",
+    f.evidence ? `\n## Evidence\n${f.evidence}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
 export function FindingDetail({
   session,
   steps,
@@ -59,6 +90,7 @@ export function FindingDetail({
   onReload?: () => Promise<void>;
 }) {
   const [copied, setCopied] = useState(false);
+  const [bugCopied, setBugCopied] = useState(false);
   const reproLines = finding.repro
     .split("\n")
     .map((l) => l.replace(/^\s*\d+[.)]\s*/, "").trim())
@@ -103,6 +135,21 @@ export function FindingDetail({
           }}
         >
           <Copy size={13} strokeWidth={1.5} /> {copied ? "Copied" : "Copy fix prompt"}
+        </button>
+        <button
+          type="button"
+          className={BTN_OUTLINE_SM}
+          onClick={async () => {
+            try {
+              await navigator.clipboard.writeText(bugReport(finding, session));
+              setBugCopied(true);
+              setTimeout(() => setBugCopied(false), 1600);
+            } catch {
+              setBugCopied(false);
+            }
+          }}
+        >
+          <Copy size={13} strokeWidth={1.5} /> {bugCopied ? "Copied" : "Copy bug report"}
         </button>
         <label className="inline-flex items-center gap-[7px] text-[13px] font-medium text-text-2">
           Status

@@ -1,4 +1,4 @@
-export type Platform = "Web" | "iOS" | "Android" | "macOS";
+export type Platform = "Web" | "iOS" | "Android";
 export type SessionStatus = "running" | "completed" | "failed";
 export type Severity = "critical" | "high" | "medium" | "low";
 export type StepStatus = "pending" | "running" | "done" | "failed";

@@ -101,26 +101,25 @@ export function StepRow({
             </p>
           )}
           {!step.result && step.detail && <p className={detailRow}>{step.detail}</p>}
-          {step.tool === "screenshot" &&
-            (screenshotUrl && !shotFailed ? (
-              <a
-                href={screenshotUrl}
-                target="_blank"
-                rel="noreferrer"
-                className="mt-2 block overflow-hidden rounded-card border border-border bg-paper"
-              >
-                <img
-                  src={screenshotUrl}
-                  alt="Screenshot captured during the run"
-                  className="block w-full"
-                  onError={() => setShotFailed(true)}
-                />
-              </a>
-            ) : (
-              <div className="mt-2 rounded-card border border-dashed border-border-strong bg-paper px-3 py-[22px] text-center text-[12.5px] text-text-2">
-                No screenshot captured
-              </div>
-            ))}
+          {screenshotUrl && !shotFailed ? (
+            <a
+              href={screenshotUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="mt-2 block overflow-hidden rounded-card border border-border bg-paper"
+            >
+              <img
+                src={screenshotUrl}
+                alt="Screenshot captured during the run"
+                className="block w-full"
+                onError={() => setShotFailed(true)}
+              />
+            </a>
+          ) : step.tool === "screenshot" ? (
+            <div className="mt-2 rounded-card border border-dashed border-border-strong bg-paper px-3 py-[22px] text-center text-[12.5px] text-text-2">
+              No screenshot captured
+            </div>
+          ) : null}
           {step.at && <p className="text-[12.5px] leading-[1.45] text-text-2">{clock(step.at)}</p>}
         </div>
       )}

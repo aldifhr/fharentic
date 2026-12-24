@@ -13,7 +13,7 @@ import { ApiError } from "./errors.js";
 const bounded = (max: number) => Schema.String.pipe(Schema.check(Schema.isMaxLength(max)));
 const optStr = (max: number) => Schema.optional(bounded(max));
 
-const PlatformSchema = Schema.Literals(["Web", "iOS", "Android", "macOS"]);
+const PlatformSchema = Schema.Literals(["Web", "iOS", "Android"]);
 const SeveritySchema = Schema.Literals(["critical", "high", "medium", "low"]);
 const TestCaseStatusSchema = Schema.Literals(["untested", "pass", "fail", "blocked"]);
 const FindingStatusSchema = Schema.Literals(["open", "quarantined", "resolved"]);

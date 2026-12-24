@@ -517,7 +517,7 @@ export function seed(): StoredDb {
         id: id(),
         group: "Product",
         title: "Supported platforms",
-        body: "Web first, then iOS and Android. macOS is internal only.",
+        body: "Web first, then iOS and Android.",
       },
       {
         id: id(),

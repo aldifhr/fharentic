@@ -58,6 +58,10 @@ describe("brief URL extraction and target validation", () => {
       password: "hunter2",
     });
     expect(extractCredentials("test the password field")).toEqual({});
+    // Sentence punctuation after the password is prose, not part of it.
+    expect(
+      extractCredentials("login with standard_user, password: secret_sauce. Then open the cart."),
+    ).toEqual({ password: "secret_sauce" });
   });
 });
 

@@ -529,6 +529,26 @@ describe("L7: keyboard access and honest dead controls", () => {
     expect(screen.queryByText("No screenshot captured")).toBeNull();
   });
 
+  it("shows a per-step evidence screenshot on ordinary steps too", () => {
+    render(
+      <StepRow
+        step={{
+          id: "st4",
+          label: "Click Login",
+          tool: "click",
+          detail: "",
+          status: "done",
+          at: null,
+          result: "Clicked; now at https://example.test/inventory.html (target at 814,302).",
+        }}
+        screenshotUrl="/api/sessions/s1/screenshot?step=st4"
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Click Login (done)" }));
+    const img = screen.getByRole("img", { name: "Screenshot captured during the run" });
+    expect(img.getAttribute("src")).toBe("/api/sessions/s1/screenshot?step=st4");
+  });
+
   it("pane detail tab opens from a test case, closes, and prev/next moves", async () => {
     const session = makeSession({
       testCases: [

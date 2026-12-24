@@ -169,6 +169,19 @@ describe("sessions contract", () => {
     const shot = await call("GET", `/api/sessions/${sessionId}/screenshot`);
     expect(shot.status).toBe(200);
     expect(shot.type).toContain("image/png");
+
+    // Per-step evidence: only for steps that belong to this session.
+    const stepId = sessions[0].steps[0].id as string;
+    writeFileSync(
+      join(shotDir, `${sessionId}-${stepId}.png`),
+      Buffer.from([0x89, 0x50, 0x4e, 0x47]),
+    );
+    const stepShot = await call("GET", `/api/sessions/${sessionId}/screenshot?step=${stepId}`);
+    expect(stepShot.status).toBe(200);
+    expect((await call("GET", `/api/sessions/${sessionId}/screenshot?step=nope-123`)).status).toBe(
+      404,
+    );
+    expect((await call("GET", `/api/sessions/${sessionId}/screenshot?step=../x`)).status).toBe(404);
   });
 
   it("rejects credential re-runs for unknown or URL-less sessions", async () => {
